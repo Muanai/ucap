@@ -1,18 +1,19 @@
 //! Ucap CLI / hotkey runner.
-//! Press Ctrl+Alt+Space to start listening, press again to stop, transcribe, and inject text.
+//! Press `Ctrl+Alt+Space` to start listening, press again to stop, transcribe, and inject text.
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use std::env;
 use std::error::Error;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+use ucap::InjectMode;
 use ucap::asr::AsrEngine;
 use ucap::controller::{Controller, DictationConfig, DictationState, EngineEvent};
 use ucap::hotkey::HotkeyHandle;
-use ucap::InjectMode;
 
 #[derive(Debug, PartialEq, Eq)]
 struct CliOptions {
@@ -50,7 +51,11 @@ where
                 inject_mode = match mode.as_str() {
                     "paste" => InjectMode::ClipboardPaste,
                     "type" | "typing" => InjectMode::SimulatedTyping,
-                    other => return Err(format!("unknown --inject mode: {other} (expected paste or type)")),
+                    other => {
+                        return Err(format!(
+                            "unknown --inject mode: {other} (expected paste or type)"
+                        ));
+                    }
                 };
             }
             "--no-restore-clipboard" => restore_clipboard = false,
@@ -68,11 +73,17 @@ where
 }
 
 fn resolve_default_model(filename: &str) -> PathBuf {
-    let local = Path::new("models").join(filename);
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let exe = env::current_exe().ok();
+    resolve_model_from(filename, &cwd, exe.as_deref())
+}
+
+fn resolve_model_from(filename: &str, cwd: &Path, exe_path: Option<&Path>) -> PathBuf {
+    let local = cwd.join("models").join(filename);
     if local.exists() {
         return local;
     }
-    if let Ok(exe) = env::current_exe() {
+    if let Some(exe) = exe_path {
         for ancestor in exe.ancestors().skip(1).take(3) {
             let candidate = ancestor.join("models").join(filename);
             if candidate.exists() {
@@ -80,7 +91,33 @@ fn resolve_default_model(filename: &str) -> PathBuf {
             }
         }
     }
-    local
+    Path::new("models").join(filename)
+}
+
+fn should_toggle_on_hotkey(event: GlobalHotKeyEvent, expected_id: u32) -> bool {
+    event.id == expected_id && event.state == HotKeyState::Pressed
+}
+
+fn write_engine_event(
+    ev: &EngineEvent,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> std::io::Result<()> {
+    match ev {
+        EngineEvent::StateChanged(DictationState::Listening) => writeln!(out, "[Listening...]"),
+        EngineEvent::StateChanged(DictationState::Transcribing) => {
+            writeln!(out, "[Transcribing...]")
+        }
+        EngineEvent::StateChanged(DictationState::Idle) => Ok(()),
+        EngineEvent::Transcribed(text) => {
+            if text.is_empty() {
+                writeln!(out, "[No speech detected]")
+            } else {
+                writeln!(out, "[Transcript] {text}")
+            }
+        }
+        EngineEvent::Error(msg) => writeln!(err, "{msg}"),
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -88,7 +125,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         Ok(opts) => opts,
         Err(msg) => {
             eprintln!("Error: {msg}");
-            eprintln!("Usage: ucap [--asr <path>] [--vad <path>] [--lang <code>] [--inject paste|type] [--no-restore-clipboard]");
+            eprintln!(
+                "Usage: ucap [--asr <path>] [--vad <path>] [--lang <code>] [--inject paste|type] [--no-restore-clipboard]"
+            );
             std::process::exit(2);
         }
     };
@@ -123,31 +162,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
 
     let receiver = GlobalHotKeyEvent::receiver();
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
     loop {
         pump_platform_events();
 
         while let Ok(event) = receiver.try_recv() {
-            if event.id == hotkey_id && event.state == HotKeyState::Pressed {
+            if should_toggle_on_hotkey(event, hotkey_id) {
                 controller.toggle();
             }
         }
 
         for ev in controller.drain_events() {
-            match ev {
-                EngineEvent::StateChanged(DictationState::Listening) => println!("[Listening...]"),
-                EngineEvent::StateChanged(DictationState::Transcribing) => {
-                    println!("[Transcribing...]")
-                }
-                EngineEvent::StateChanged(DictationState::Idle) => {}
-                EngineEvent::Transcribed(text) => {
-                    if text.is_empty() {
-                        println!("[No speech detected]");
-                    } else {
-                        println!("[Transcript] {text}");
-                    }
-                }
-                EngineEvent::Error(err) => eprintln!("{err}"),
-            }
+            let _ = write_engine_event(&ev, &mut stdout, &mut stderr);
         }
 
         thread::sleep(Duration::from_millis(20));
@@ -157,13 +184,15 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(target_os = "windows")]
 fn pump_platform_events() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
     };
+    // SAFETY: `MSG` is a plain-old-data Win32 struct valid when zero-initialized,
+    // and passing a null `HWND` drains messages queued for the calling thread.
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
-        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        while PeekMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&raw const msg);
+            DispatchMessageW(&raw const msg);
         }
     }
 }
@@ -174,9 +203,15 @@ fn pump_platform_events() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
-    fn parses_valid_flags() {
+    fn parses_valid_flags_and_defaults() {
+        let defaults = parse_args([]).unwrap();
+        assert_eq!(defaults.lang, "en");
+        assert_eq!(defaults.inject_mode, InjectMode::ClipboardPaste);
+        assert!(defaults.restore_clipboard);
+
         let opts = parse_args([
             "--asr".into(),
             "a.tzf".into(),
@@ -195,12 +230,106 @@ mod tests {
         assert_eq!(opts.lang, "id");
         assert_eq!(opts.inject_mode, InjectMode::SimulatedTyping);
         assert!(!opts.restore_clipboard);
+
+        assert_eq!(
+            parse_args(["--inject".into(), "paste".into()])
+                .unwrap()
+                .inject_mode,
+            InjectMode::ClipboardPaste
+        );
+        assert_eq!(
+            parse_args(["--inject".into(), "typing".into()])
+                .unwrap()
+                .inject_mode,
+            InjectMode::SimulatedTyping
+        );
     }
 
     #[test]
     fn rejects_unknown_flag_and_missing_value() {
         assert!(parse_args(["--bogus".into()]).is_err());
         assert!(parse_args(["--asr".into()]).is_err());
+        assert!(parse_args(["--vad".into()]).is_err());
+        assert!(parse_args(["--lang".into()]).is_err());
+        assert!(parse_args(["--inject".into()]).is_err());
         assert!(parse_args(["--inject".into(), "magic".into()]).is_err());
+    }
+
+    #[test]
+    fn resolves_model_from_cwd_then_exe_ancestors_then_fallback() {
+        let root = std::env::temp_dir().join(format!("ucap_test_{}_models", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let cwd = root.join("cwd");
+        let empty_cwd = root.join("empty_cwd");
+        let exe_dir = root.join("repo").join("target").join("debug");
+        fs::create_dir_all(cwd.join("models")).unwrap();
+        fs::create_dir_all(&empty_cwd).unwrap();
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(root.join("repo").join("models")).unwrap();
+
+        let cwd_model = cwd.join("models").join("model.tzf");
+        let repo_model = root.join("repo").join("models").join("model.tzf");
+        fs::write(&cwd_model, b"").unwrap();
+        fs::write(&repo_model, b"").unwrap();
+
+        let exe_path = exe_dir.join("ucap.exe");
+        assert_eq!(
+            resolve_model_from("model.tzf", &cwd, Some(&exe_path)),
+            cwd_model
+        );
+        assert_eq!(
+            resolve_model_from("model.tzf", &empty_cwd, Some(&exe_path)),
+            repo_model
+        );
+        assert_eq!(
+            resolve_model_from("missing.tzf", &empty_cwd, Some(&exe_path)),
+            PathBuf::from("models").join("missing.tzf")
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn filters_hotkey_events_by_id_and_pressed_state() {
+        let matched = GlobalHotKeyEvent {
+            id: 42,
+            state: HotKeyState::Pressed,
+        };
+        let released = GlobalHotKeyEvent {
+            id: 42,
+            state: HotKeyState::Released,
+        };
+        let wrong_id = GlobalHotKeyEvent {
+            id: 7,
+            state: HotKeyState::Pressed,
+        };
+
+        assert!(should_toggle_on_hotkey(matched, 42));
+        assert!(!should_toggle_on_hotkey(released, 42));
+        assert!(!should_toggle_on_hotkey(wrong_id, 42));
+    }
+
+    #[test]
+    fn formats_all_engine_events_to_stdout_and_stderr() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        for ev in [
+            EngineEvent::StateChanged(DictationState::Listening),
+            EngineEvent::StateChanged(DictationState::Transcribing),
+            EngineEvent::StateChanged(DictationState::Idle),
+            EngineEvent::Transcribed(String::new()),
+            EngineEvent::Transcribed("Hello world".into()),
+            EngineEvent::Error("boom".into()),
+        ] {
+            write_engine_event(&ev, &mut out, &mut err).unwrap();
+        }
+
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "[Listening...]\n[Transcribing...]\n[No speech detected]\n[Transcript] Hello world\n"
+        );
+        assert_eq!(String::from_utf8(err).unwrap(), "boom\n");
     }
 }
