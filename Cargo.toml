@@ -13,10 +13,18 @@ arboard = "3.4"
 enigo = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 proptest = "1.12"
+
+# TinyASR's int4 kernels are unusably slow at opt-level 0, so optimize it even in dev builds.
+[profile.dev.package.tinyasr]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
