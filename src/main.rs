@@ -332,4 +332,83 @@ mod tests {
         );
         assert_eq!(String::from_utf8(err).unwrap(), "boom\n");
     }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn prop_parse_args_roundtrip(
+                asr in "[a-zA-Z0-9_./-]{1,24}",
+                vad in "[a-zA-Z0-9_./-]{1,24}",
+                lang in "[a-z]{2,8}",
+                use_typing in any::<bool>(),
+                restore_clipboard in any::<bool>(),
+            ) {
+                let mut args = vec![
+                    "--asr".into(),
+                    asr.clone(),
+                    "--vad".into(),
+                    vad.clone(),
+                    "--lang".into(),
+                    lang.clone(),
+                    "--inject".into(),
+                    if use_typing { "type".into() } else { "paste".into() },
+                ];
+                if !restore_clipboard {
+                    args.push("--no-restore-clipboard".into());
+                }
+
+                let opts = parse_args(args).unwrap();
+                prop_assert_eq!(opts.asr_path, PathBuf::from(asr));
+                prop_assert_eq!(opts.vad_path, PathBuf::from(vad));
+                prop_assert_eq!(opts.lang, lang);
+                prop_assert_eq!(
+                    opts.inject_mode,
+                    if use_typing {
+                        InjectMode::SimulatedTyping
+                    } else {
+                        InjectMode::ClipboardPaste
+                    }
+                );
+                prop_assert_eq!(opts.restore_clipboard, restore_clipboard);
+            }
+
+            #[test]
+            fn prop_parse_args_rejects_arbitrary_unknown_flags(flag in ".*") {
+                prop_assume!(
+                    !matches!(
+                        flag.as_str(),
+                        "--asr" | "--vad" | "--lang" | "--inject" | "--no-restore-clipboard"
+                    )
+                );
+                prop_assert!(parse_args([flag]).is_err());
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_should_toggle_on_hotkey() {
+        let id: u32 = kani::any();
+        let expected_id: u32 = kani::any();
+        let pressed: bool = kani::any();
+        let event = GlobalHotKeyEvent {
+            id,
+            state: if pressed {
+                HotKeyState::Pressed
+            } else {
+                HotKeyState::Released
+            },
+        };
+        assert_eq!(
+            should_toggle_on_hotkey(event, expected_id),
+            id == expected_id && pressed
+        );
+    }
 }
