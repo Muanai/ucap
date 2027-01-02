@@ -366,4 +366,210 @@ mod tests {
             vec!["clip_set:dictated", "mod_down", "click_v", "mod_up"]
         );
     }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn prop_inject_modifier_balance_and_clipboard_invariants(
+                text in ".*",
+                use_paste in any::<bool>(),
+                restore_clipboard in any::<bool>(),
+                initial_clip in proptest::option::of(".*"),
+                fail_click_v in any::<bool>(),
+                fail_release in any::<bool>(),
+            ) {
+                let state = Rc::new(RefCell::new(FakeState {
+                    clipboard: initial_clip.clone(),
+                    fail_click_v,
+                    fail_release,
+                    ..FakeState::default()
+                }));
+                let kb_state = Rc::clone(&state);
+                let clip_state = Rc::clone(&state);
+                let mode = if use_paste {
+                    InjectMode::ClipboardPaste
+                } else {
+                    InjectMode::SimulatedTyping
+                };
+
+                let _ = inject_with(
+                    &text,
+                    mode,
+                    restore_clipboard,
+                    || Ok(FakeKeyboard(kb_state)),
+                    || Ok(FakeClipboard(clip_state)),
+                    |_| {},
+                );
+
+                let st = state.borrow();
+                let downs = st.events.iter().filter(|e| e.as_str() == "mod_down").count();
+                let ups = st.events.iter().filter(|e| e.as_str() == "mod_up").count();
+                prop_assert_eq!(downs, ups);
+
+                if text.is_empty() {
+                    prop_assert!(st.events.is_empty());
+                } else if !use_paste {
+                    prop_assert_eq!(&st.events, &vec![format!("type:{text}")]);
+                } else if restore_clipboard && !fail_click_v && !fail_release
+                    && let Some(prev) = initial_clip
+                {
+                    prop_assert_eq!(st.clipboard.as_deref(), Some(prev.as_str()));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use std::cell::Cell;
+    use std::fmt;
+
+    #[derive(Debug)]
+    struct SymbolicErr;
+
+    impl fmt::Display for SymbolicErr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("err")
+        }
+    }
+
+    impl Error for SymbolicErr {}
+
+    struct SymbolicKeyboard<'a> {
+        modifier_down: &'a Cell<bool>,
+        press_count: &'a Cell<u8>,
+        release_count: &'a Cell<u8>,
+        fail_type: bool,
+        fail_press: bool,
+        fail_click_v: bool,
+        fail_release: bool,
+    }
+
+    impl KeyboardOps for SymbolicKeyboard<'_> {
+        fn type_text(&mut self, _text: &str) -> Result<(), Box<dyn Error>> {
+            if self.fail_type {
+                Err(Box::new(SymbolicErr))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn press_paste_modifier(&mut self) -> Result<(), Box<dyn Error>> {
+            if self.fail_press {
+                return Err(Box::new(SymbolicErr));
+            }
+            self.modifier_down.set(true);
+            self.press_count.set(self.press_count.get() + 1);
+            Ok(())
+        }
+
+        fn click_v(&mut self) -> Result<(), Box<dyn Error>> {
+            if self.fail_click_v {
+                Err(Box::new(SymbolicErr))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn release_paste_modifier(&mut self) -> Result<(), Box<dyn Error>> {
+            assert!(self.modifier_down.get());
+            self.release_count.set(self.release_count.get() + 1);
+            if self.fail_release {
+                return Err(Box::new(SymbolicErr));
+            }
+            self.modifier_down.set(false);
+            Ok(())
+        }
+    }
+
+    struct SymbolicClipboard {
+        has_prev_clip: bool,
+        fail_set_clip: bool,
+    }
+
+    impl ClipboardOps for SymbolicClipboard {
+        fn get_text(&mut self) -> Result<String, Box<dyn Error>> {
+            if self.has_prev_clip {
+                Ok(String::new())
+            } else {
+                Err(Box::new(SymbolicErr))
+            }
+        }
+
+        fn set_text(&mut self, _text: &str) -> Result<(), Box<dyn Error>> {
+            if self.fail_set_clip {
+                Err(Box::new(SymbolicErr))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn proof_inject_modifier_never_stuck() {
+        let is_empty: bool = kani::any();
+        let use_paste: bool = kani::any();
+        let restore_clipboard: bool = kani::any();
+        let has_prev_clip: bool = kani::any();
+        let fail_make_kb: bool = kani::any();
+        let fail_type: bool = kani::any();
+        let fail_make_clip: bool = kani::any();
+        let fail_set_clip: bool = kani::any();
+        let fail_press: bool = kani::any();
+        let fail_click_v: bool = kani::any();
+        let fail_release: bool = kani::any();
+
+        let modifier_down = Cell::new(false);
+        let press_count = Cell::new(0_u8);
+        let release_count = Cell::new(0_u8);
+
+        let text = if is_empty { "" } else { "x" };
+        let mode = if use_paste {
+            InjectMode::ClipboardPaste
+        } else {
+            InjectMode::SimulatedTyping
+        };
+
+        let _ = inject_with(
+            text,
+            mode,
+            restore_clipboard,
+            || {
+                if fail_make_kb {
+                    Err(Box::new(SymbolicErr) as Box<dyn Error>)
+                } else {
+                    Ok(SymbolicKeyboard {
+                        modifier_down: &modifier_down,
+                        press_count: &press_count,
+                        release_count: &release_count,
+                        fail_type,
+                        fail_press,
+                        fail_click_v,
+                        fail_release,
+                    })
+                }
+            },
+            || {
+                if fail_make_clip {
+                    Err(Box::new(SymbolicErr) as Box<dyn Error>)
+                } else {
+                    Ok(SymbolicClipboard {
+                        has_prev_clip,
+                        fail_set_clip,
+                    })
+                }
+            },
+            |_| {},
+        );
+
+        assert_eq!(press_count.get(), release_count.get());
+        if !fail_release {
+            assert!(!modifier_down.get());
+        }
+    }
 }
