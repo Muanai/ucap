@@ -1,4 +1,4 @@
-//! Ucap core library: audio capture, TinyASR transcription, hotkeys, and text injection.
+//! Ucap core library: audio capture, `TinyASR` transcription, hotkeys, and text injection.
 
 pub mod asr;
 pub mod audio;
