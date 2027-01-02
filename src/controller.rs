@@ -55,6 +55,33 @@ impl Controller<DefaultAudioSource, AsrEngine, DefaultInjector> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToggleAction {
+    StartCapture,
+    StopCapture,
+    IgnoreBusy,
+}
+
+pub(crate) const fn derive_state(has_capture: bool, is_transcribing: bool) -> DictationState {
+    if has_capture {
+        DictationState::Listening
+    } else if is_transcribing {
+        DictationState::Transcribing
+    } else {
+        DictationState::Idle
+    }
+}
+
+pub(crate) const fn decide_toggle(has_capture: bool, is_transcribing: bool) -> ToggleAction {
+    if has_capture {
+        ToggleAction::StopCapture
+    } else if is_transcribing {
+        ToggleAction::IgnoreBusy
+    } else {
+        ToggleAction::StartCapture
+    }
+}
+
 impl<S: AudioSource, T: Transcriber, I: TextInjector> Controller<S, T, I> {
     pub fn with_backends(
         audio_source: S,
@@ -76,35 +103,36 @@ impl<S: AudioSource, T: Transcriber, I: TextInjector> Controller<S, T, I> {
     }
 
     pub fn state(&self) -> DictationState {
-        if self.capture.is_some() {
-            DictationState::Listening
-        } else if self.transcribing.load(Ordering::Acquire) {
-            DictationState::Transcribing
-        } else {
-            DictationState::Idle
-        }
+        derive_state(
+            self.capture.is_some(),
+            self.transcribing.load(Ordering::Acquire),
+        )
     }
 
     pub fn toggle(&mut self) {
-        if let Some(capture) = self.capture.take() {
-            self.finish_capture(capture);
-            return;
-        }
-        if self.transcribing.load(Ordering::Acquire) {
-            return;
-        }
-        match self.audio_source.start() {
-            Ok(capture) => {
-                self.capture = Some(capture);
-                let _ = self
-                    .tx
-                    .send(EngineEvent::StateChanged(DictationState::Listening));
+        match decide_toggle(
+            self.capture.is_some(),
+            self.transcribing.load(Ordering::Acquire),
+        ) {
+            ToggleAction::StopCapture => {
+                if let Some(capture) = self.capture.take() {
+                    self.finish_capture(capture);
+                }
             }
-            Err(err) => {
-                let _ = self.tx.send(EngineEvent::Error(format!(
-                    "Failed to start audio capture: {err}"
-                )));
-            }
+            ToggleAction::IgnoreBusy => {}
+            ToggleAction::StartCapture => match self.audio_source.start() {
+                Ok(capture) => {
+                    self.capture = Some(capture);
+                    let _ = self
+                        .tx
+                        .send(EngineEvent::StateChanged(DictationState::Listening));
+                }
+                Err(err) => {
+                    let _ = self.tx.send(EngineEvent::Error(format!(
+                        "Failed to start audio capture: {err}"
+                    )));
+                }
+            },
         }
     }
 
@@ -459,5 +487,221 @@ mod tests {
             EngineEvent::StateChanged(DictationState::Idle)
         );
         assert_eq!(controller.state(), DictationState::Idle);
+    }
+
+    mod proptests {
+        use super::*;
+        use proptest::collection::vec as prop_vec;
+        use proptest::prelude::*;
+
+        struct DynamicAudioSource {
+            fail_next: bool,
+            start_count: usize,
+        }
+
+        impl AudioSource for DynamicAudioSource {
+            type Capture = FakeCapture;
+
+            fn start(&mut self) -> Result<Self::Capture, String> {
+                self.start_count += 1;
+                if self.fail_next {
+                    Err("mic busy".into())
+                } else {
+                    Ok(FakeCapture(vec![0.1]))
+                }
+            }
+        }
+
+        struct DynamicTranscriber {
+            next_non_empty: Mutex<bool>,
+            gate: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
+        }
+
+        impl Transcriber for DynamicTranscriber {
+            fn transcribe(&self, _samples_16k: &[f32], _langs: &[&str]) -> String {
+                let gate = self.gate.lock().unwrap().take();
+                if let Some((entered, unblock)) = gate {
+                    let _ = entered.send(());
+                    let _ = unblock.recv();
+                }
+                if *self.next_non_empty.lock().unwrap() {
+                    "ok".into()
+                } else {
+                    String::new()
+                }
+            }
+        }
+
+        struct DynamicInjector {
+            fail_next: Mutex<bool>,
+            calls: Mutex<Vec<String>>,
+        }
+
+        impl TextInjector for DynamicInjector {
+            fn inject(
+                &self,
+                text: &str,
+                _mode: InjectMode,
+                _restore_clipboard: bool,
+            ) -> Result<(), String> {
+                self.calls.lock().unwrap().push(text.into());
+                if *self.fail_next.lock().unwrap() {
+                    Err("inject failed".into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn prop_controller_state_machine_recovers_and_respects_invariants(
+                steps in prop_vec((any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>()), 1..20),
+            ) {
+                let source = DynamicAudioSource {
+                    fail_next: false,
+                    start_count: 0,
+                };
+                let transcriber = Arc::new(DynamicTranscriber {
+                    next_non_empty: Mutex::new(false),
+                    gate: Mutex::new(None),
+                });
+                let injector = Arc::new(DynamicInjector {
+                    fail_next: Mutex::new(false),
+                    calls: Mutex::new(Vec::new()),
+                });
+
+                let mut controller = Controller::with_backends(
+                    source,
+                    Arc::clone(&transcriber),
+                    Arc::clone(&injector),
+                    config(),
+                );
+                let timeout = Duration::from_secs(2);
+
+                for (audio_fail, transcript_non_empty, inject_fail, mid_flight_toggle) in steps {
+                    controller.audio_source.fail_next = audio_fail;
+                    *transcriber.next_non_empty.lock().unwrap() = transcript_non_empty;
+                    *injector.fail_next.lock().unwrap() = inject_fail;
+
+                    controller.toggle();
+                    if audio_fail {
+                        prop_assert_eq!(controller.state(), DictationState::Idle);
+                        prop_assert_eq!(
+                            controller.recv_timeout(timeout).unwrap(),
+                            EngineEvent::Error("Failed to start audio capture: mic busy".into())
+                        );
+                        continue;
+                    }
+
+                    prop_assert_eq!(controller.state(), DictationState::Listening);
+                    let listening_ev = controller.recv_timeout(timeout).unwrap();
+                    prop_assert_eq!(
+                        listening_ev,
+                        EngineEvent::StateChanged(DictationState::Listening)
+                    );
+
+                    let gate_unblock = if mid_flight_toggle {
+                        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+                        let (unblock_tx, unblock_rx) = mpsc::sync_channel(1);
+                        *transcriber.gate.lock().unwrap() = Some((entered_tx, unblock_rx));
+                        Some((entered_rx, unblock_tx))
+                    } else {
+                        None
+                    };
+
+                    let starts_before_stop = controller.audio_source.start_count;
+                    controller.toggle();
+                    let transcribing_ev = controller.recv_timeout(timeout).unwrap();
+                    prop_assert_eq!(
+                        transcribing_ev,
+                        EngineEvent::StateChanged(DictationState::Transcribing)
+                    );
+
+                    if let Some((entered_rx, unblock_tx)) = gate_unblock {
+                        entered_rx.recv_timeout(timeout).unwrap();
+                        prop_assert_eq!(controller.state(), DictationState::Transcribing);
+                        controller.toggle();
+                        prop_assert_eq!(controller.state(), DictationState::Transcribing);
+                        prop_assert_eq!(controller.audio_source.start_count, starts_before_stop);
+                        unblock_tx.send(()).unwrap();
+                    }
+
+                    loop {
+                        match controller.recv_timeout(timeout).unwrap() {
+                            EngineEvent::StateChanged(DictationState::Idle) => {
+                                break;
+                            }
+                            EngineEvent::StateChanged(other) => {
+                                prop_assert!(
+                                    false,
+                                    "unexpected transition while transcribing: {:?}",
+                                    other
+                                );
+                            }
+                            EngineEvent::Transcribed(_) | EngineEvent::Error(_) => {}
+                        }
+                    }
+                    prop_assert_eq!(controller.state(), DictationState::Idle);
+                }
+
+                prop_assert_eq!(controller.state(), DictationState::Idle);
+                for text in injector.calls.lock().unwrap().iter() {
+                    prop_assert!(!text.is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn proof_state_machine_invariants() {
+        let mut has_capture = false;
+        let mut is_transcribing = false;
+
+        for _ in 0..6 {
+            let is_toggle: bool = kani::any();
+            if is_toggle {
+                let start_ok: bool = kani::any();
+                match decide_toggle(has_capture, is_transcribing) {
+                    ToggleAction::StartCapture => {
+                        assert!(!has_capture && !is_transcribing);
+                        if start_ok {
+                            has_capture = true;
+                        }
+                    }
+                    ToggleAction::StopCapture => {
+                        assert!(has_capture && !is_transcribing);
+                        has_capture = false;
+                        is_transcribing = true;
+                    }
+                    ToggleAction::IgnoreBusy => {
+                        assert!(!has_capture && is_transcribing);
+                    }
+                }
+            } else if is_transcribing {
+                is_transcribing = false;
+            }
+
+            assert!(!(has_capture && is_transcribing));
+            match derive_state(has_capture, is_transcribing) {
+                DictationState::Idle => assert!(!has_capture && !is_transcribing),
+                DictationState::Listening => assert!(has_capture && !is_transcribing),
+                DictationState::Transcribing => assert!(!has_capture && is_transcribing),
+            }
+            if is_transcribing {
+                assert_eq!(
+                    decide_toggle(has_capture, is_transcribing),
+                    ToggleAction::IgnoreBusy
+                );
+            }
+        }
     }
 }
