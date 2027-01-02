@@ -133,4 +133,92 @@ mod tests {
 
         fs::remove_dir_all(&dir).unwrap();
     }
+
+    mod proptests {
+        use super::*;
+        use proptest::collection::vec as prop_vec;
+        use proptest::prelude::*;
+
+        #[derive(Debug, Clone)]
+        enum Step {
+            Commit(Vec<(String, bool)>),
+            Replace(Vec<(String, bool)>),
+            Partial(Vec<(String, bool)>),
+            Language(String),
+            Eou(f32, f32),
+        }
+
+        fn step_strategy() -> impl Strategy<Value = Step> {
+            let word_vec = prop_vec(("[a-zA-Z0-9,.!?]{1,8}", any::<bool>()), 0..6);
+            prop_oneof![
+                word_vec.clone().prop_map(Step::Commit),
+                word_vec.clone().prop_map(Step::Replace),
+                word_vec.prop_map(Step::Partial),
+                "[a-z]{2}".prop_map(Step::Language),
+                (0.0_f32..10.0, 0.0_f32..=1.0).prop_map(|(at, p)| Step::Eou(at, p)),
+            ]
+        }
+
+        fn to_event(step: &Step) -> Event {
+            match step {
+                Step::Commit(ws) => Event::Commit(ws.iter().map(|(t, j)| word(t, *j)).collect()),
+                Step::Replace(ws) => Event::Replace(ws.iter().map(|(t, j)| word(t, *j)).collect()),
+                Step::Partial(ws) => Event::Partial {
+                    open: ws.iter().map(|(t, j)| word(t, *j)).collect(),
+                    tail: Vec::new(),
+                },
+                Step::Language(l) => Event::Language(l.clone()),
+                Step::Eou(at, p) => Event::Eou { at: *at, p: *p },
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn prop_format_words_trim_and_join_invariants(
+                raw_words in prop_vec(("\\PC{0,16}", any::<bool>()), 0..32),
+                tokens in prop_vec("[a-zA-Z0-9]{1,8}", 1..20),
+            ) {
+                let words: Vec<Word> = raw_words.iter().map(|(t, j)| word(t, *j)).collect();
+                let formatted = format_words(&words);
+                prop_assert_eq!(formatted.as_str(), formatted.trim());
+
+                let spaced: Vec<Word> = tokens.iter().map(|t| word(t, false)).collect();
+                let spaced_out = format_words(&spaced);
+                let split_tokens: Vec<&str> = spaced_out.split(' ').collect();
+                let expected: Vec<&str> = tokens.iter().map(String::as_str).collect();
+                prop_assert_eq!(split_tokens, expected);
+
+                let joined: Vec<Word> = tokens.iter().map(|t| word(t, true)).collect();
+                let joined_out = format_words(&joined);
+                prop_assert!(!joined_out.contains(' '));
+                prop_assert_eq!(joined_out, tokens.concat());
+            }
+
+            #[test]
+            fn prop_collect_transcript_ignores_non_commit_and_replace_dominates(
+                steps in prop_vec(step_strategy(), 0..32),
+            ) {
+                let all_events: Vec<Event> = steps.iter().map(to_event).collect();
+                let filtered: Vec<Event> = all_events
+                    .iter()
+                    .filter(|e| matches!(e, Event::Commit(_) | Event::Replace(_)))
+                    .cloned()
+                    .collect();
+
+                let full_out = collect_transcript(all_events.clone());
+                let filtered_out = collect_transcript(filtered);
+                prop_assert_eq!(&full_out, &filtered_out);
+
+                if let Some(last_idx) = all_events
+                    .iter()
+                    .rposition(|e| matches!(e, Event::Replace(_)))
+                {
+                    prop_assert_eq!(
+                        full_out,
+                        collect_transcript(all_events[last_idx..].to_vec())
+                    );
+                }
+            }
+        }
+    }
 }
