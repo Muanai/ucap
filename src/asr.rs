@@ -6,8 +6,42 @@ use std::fs;
 use std::path::Path;
 use tinyasr::{Event, Word};
 
+pub trait TranscribeSession {
+    fn push(&mut self, samples_16k: &[f32]);
+    fn finish(self) -> String;
+}
+
 pub trait Transcriber: Send + Sync + 'static {
-    fn transcribe(&self, samples_16k: &[f32], langs: &[&str]) -> String;
+    type Session<'a>: TranscribeSession
+    where
+        Self: 'a;
+
+    fn start_session<'a>(&'a self, langs: &[&str]) -> Self::Session<'a>;
+
+    fn transcribe(&self, samples_16k: &[f32], langs: &[&str]) -> String {
+        let mut session = self.start_session(langs);
+        session.push(samples_16k);
+        session.finish()
+    }
+}
+
+pub struct AsrSession<'a> {
+    session: tinyasr::Session<'a>,
+    words: Vec<Word>,
+}
+
+impl TranscribeSession for AsrSession<'_> {
+    fn push(&mut self, samples_16k: &[f32]) {
+        if samples_16k.is_empty() {
+            return;
+        }
+        apply_events(&mut self.words, self.session.push(samples_16k));
+    }
+
+    fn finish(mut self) -> String {
+        apply_events(&mut self.words, self.session.finish());
+        format_words(&self.words)
+    }
 }
 
 pub struct AsrEngine {
@@ -27,31 +61,38 @@ impl AsrEngine {
     }
 
     pub fn transcribe(&self, samples_16k: &[f32], langs: &[&str]) -> String {
-        let mut session = tinyasr::Session::new(&self.models, langs, tinyasr::Options::default());
-        collect_transcript(
-            session
-                .push(samples_16k)
-                .into_iter()
-                .chain(session.finish()),
-        )
+        <Self as Transcriber>::transcribe(self, samples_16k, langs)
     }
 }
 
 impl Transcriber for AsrEngine {
-    fn transcribe(&self, samples_16k: &[f32], langs: &[&str]) -> String {
-        Self::transcribe(self, samples_16k, langs)
+    type Session<'a>
+        = AsrSession<'a>
+    where
+        Self: 'a;
+
+    fn start_session<'a>(&'a self, langs: &[&str]) -> Self::Session<'a> {
+        AsrSession {
+            session: tinyasr::Session::new(&self.models, langs, tinyasr::Options::default()),
+            words: Vec::new(),
+        }
     }
 }
 
-fn collect_transcript<I: IntoIterator<Item = Event>>(events: I) -> String {
-    let mut words: Vec<Word> = Vec::new();
+fn apply_events<I: IntoIterator<Item = Event>>(words: &mut Vec<Word>, events: I) {
     for event in events {
         match event {
             Event::Commit(chunk) => words.extend(chunk),
-            Event::Replace(all) => words = all,
+            Event::Replace(all) => *words = all,
             Event::Partial { .. } | Event::Language(_) | Event::Eou { .. } => {}
         }
     }
+}
+
+#[cfg(test)]
+fn collect_transcript<I: IntoIterator<Item = Event>>(events: I) -> String {
+    let mut words: Vec<Word> = Vec::new();
+    apply_events(&mut words, events);
     format_words(&words)
 }
 
@@ -218,6 +259,23 @@ mod tests {
                         collect_transcript(all_events[last_idx..].to_vec())
                     );
                 }
+            }
+
+            #[test]
+            fn prop_apply_events_chunked_equals_all_at_once(
+                steps in prop_vec(step_strategy(), 0..32),
+                split in 0_usize..32,
+            ) {
+                let events: Vec<Event> = steps.iter().map(to_event).collect();
+                let split_at = split.min(events.len());
+                let (left, right) = events.split_at(split_at);
+
+                let mut words = Vec::new();
+                apply_events(&mut words, left.iter().cloned());
+                apply_events(&mut words, right.iter().cloned());
+
+                let expected = collect_transcript(events);
+                prop_assert_eq!(format_words(&words), expected);
             }
         }
     }
