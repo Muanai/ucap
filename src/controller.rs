@@ -112,6 +112,23 @@ impl<S: AudioSource, T: Transcriber, I: TextInjector> Controller<S, T, I> {
         )
     }
 
+    pub fn config(&self) -> &DictationConfig {
+        &self.config
+    }
+
+    pub fn set_inject_mode(&mut self, mode: InjectMode) {
+        self.config.inject_mode = mode;
+    }
+
+    pub fn set_lang(&mut self, lang: String) {
+        self.config.lang = lang;
+    }
+
+    pub fn set_engine_and_lang(&mut self, engine: Arc<T>, lang: String) {
+        self.engine = engine;
+        self.config.lang = lang;
+    }
+
     pub fn toggle(&mut self) {
         match decide_toggle(
             self.capture.is_some(),
