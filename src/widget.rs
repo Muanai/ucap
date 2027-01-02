@@ -372,6 +372,61 @@ impl UcapApp {
         }
     }
 
+    fn step_springs(&mut self, state: DictationState) -> bool {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32();
+        self.last_frame = now;
+
+        let mode_target = if self.controller.config().inject_mode == InjectMode::SimulatedTyping {
+            1.0
+        } else {
+            0.0
+        };
+        let listen_target = if state == DictationState::Idle {
+            0.0
+        } else {
+            1.0
+        };
+        let busy_target = if state == DictationState::Transcribing {
+            1.0
+        } else {
+            0.0
+        };
+        let mut animating = false;
+        animating |= self.menu_btn_blend.step(
+            if self.menu_open { 1.0 } else { 0.0 },
+            dt,
+            self.reduced_motion,
+        );
+        if self.menu_open {
+            animating |= self.menu_content_spring.step(1.0, dt, self.reduced_motion);
+        }
+        animating |= self.mode_thumb.step(mode_target, dt, self.reduced_motion);
+        animating |= self
+            .listening_blend
+            .step(listen_target, dt, self.reduced_motion);
+        animating |= self.busy_blend.step(busy_target, dt, self.reduced_motion);
+        animating |= self.toggle_press.step(
+            if self.pressed == Some(PressedButton::Toggle) {
+                1.0
+            } else {
+                0.0
+            },
+            dt,
+            self.reduced_motion,
+        );
+        animating |= self.menu_press.step(
+            if self.pressed == Some(PressedButton::Menu) {
+                1.0
+            } else {
+                0.0
+            },
+            dt,
+            self.reduced_motion,
+        );
+        animating
+    }
+
     fn poll_events(&mut self) {
         let receiver = GlobalHotKeyEvent::receiver();
         while let Ok(event) = receiver.try_recv() {
@@ -423,59 +478,9 @@ impl eframe::App for UcapApp {
             self.status_note = None;
         }
 
-        let now = Instant::now();
-        let dt = now.duration_since(self.last_frame).as_secs_f32();
-        self.last_frame = now;
-
         let state = self.controller.state();
         let can_edit_cfg = state == DictationState::Idle;
-        let mode_target = if self.controller.config().inject_mode == InjectMode::SimulatedTyping {
-            1.0
-        } else {
-            0.0
-        };
-        let listen_target = if state == DictationState::Idle {
-            0.0
-        } else {
-            1.0
-        };
-        let busy_target = if state == DictationState::Transcribing {
-            1.0
-        } else {
-            0.0
-        };
-        let mut animating = false;
-        animating |= self.menu_btn_blend.step(
-            if self.menu_open { 1.0 } else { 0.0 },
-            dt,
-            self.reduced_motion,
-        );
-        if self.menu_open {
-            animating |= self.menu_content_spring.step(1.0, dt, self.reduced_motion);
-        }
-        animating |= self.mode_thumb.step(mode_target, dt, self.reduced_motion);
-        animating |= self
-            .listening_blend
-            .step(listen_target, dt, self.reduced_motion);
-        animating |= self.busy_blend.step(busy_target, dt, self.reduced_motion);
-        animating |= self.toggle_press.step(
-            if self.pressed == Some(PressedButton::Toggle) {
-                1.0
-            } else {
-                0.0
-            },
-            dt,
-            self.reduced_motion,
-        );
-        animating |= self.menu_press.step(
-            if self.pressed == Some(PressedButton::Menu) {
-                1.0
-            } else {
-                0.0
-            },
-            dt,
-            self.reduced_motion,
-        );
+        let animating = self.step_springs(state);
 
         let ctx = ui.ctx().clone();
         if is_dragging {
@@ -1265,6 +1270,7 @@ mod win_focus {
 }
 
 #[cfg(not(target_os = "windows"))]
+#[allow(clippy::unused_self)]
 mod win_focus {
     use eframe::egui;
 
