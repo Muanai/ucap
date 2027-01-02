@@ -98,7 +98,7 @@ fn u16_to_f32(s: u16) -> f32 {
     (f32::from(s) / 32768.0) - 1.0
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 fn push_mono_frames<T: Copy>(
     buf: &Arc<Mutex<Vec<f32>>>,
     data: &[T],
@@ -113,8 +113,8 @@ fn push_mono_frames<T: Copy>(
             guard.extend(data.iter().copied().map(&to_f32));
         } else {
             for frame in data.chunks_exact(channels) {
-                let sum: f32 = frame.iter().copied().map(&to_f32).sum();
-                guard.push(sum / channels as f32);
+                let sum: f64 = frame.iter().copied().map(|s| f64::from(to_f32(s))).sum();
+                guard.push((sum / (channels as f64)) as f32);
             }
         }
     }
@@ -126,7 +126,7 @@ fn push_mono_frames<T: Copy>(
     clippy::cast_sign_loss
 )]
 fn resample_linear(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
-    if input.is_empty() || from_rate == to_rate || from_rate == 0 {
+    if input.is_empty() || from_rate == to_rate || from_rate == 0 || to_rate == 0 {
         return input.to_vec();
     }
     let ratio = f64::from(from_rate) / f64::from(to_rate);
@@ -135,10 +135,12 @@ fn resample_linear(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
     for i in 0..out_len {
         let src_pos = i as f64 * ratio;
         let idx = src_pos.floor() as usize;
-        let frac = (src_pos - idx as f64) as f32;
+        let frac = src_pos - (idx as f64);
         let s0 = input.get(idx).copied().unwrap_or(0.0);
         let s1 = input.get(idx + 1).copied().unwrap_or(s0);
-        out.push(s0 + (s1 - s0) * frac);
+        // Convex combination in f64 avoids (s1 - s0) overflow to Inf/NaN near ±f32::MAX.
+        let sample = f64::from(s0) * (1.0 - frac) + f64::from(s1) * frac;
+        out.push(sample as f32);
     }
     out
 }
@@ -206,5 +208,132 @@ mod tests {
         assert_eq!(guard.len(), 2);
         assert!((guard[0] - 0.0).abs() < 1e-5);
         assert!((guard[1] - 1.0).abs() < 1e-4);
+    }
+
+    mod proptests {
+        use super::*;
+        use proptest::collection::vec as prop_vec;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn prop_resample_identity_and_zero_rates(
+                samples in prop_vec(-1.0_f32..=1.0, 0..128),
+                rate in any::<u32>(),
+            ) {
+                prop_assert_eq!(resample_linear(&samples, rate, rate), samples.clone());
+                prop_assert_eq!(resample_linear(&samples, 0, rate), samples.clone());
+                prop_assert_eq!(resample_linear(&samples, rate, 0), samples);
+            }
+
+            #[test]
+            #[allow(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss
+            )]
+            fn prop_resample_finite_length_and_envelope_bounds(
+                samples in prop_vec(-1.0e30_f32..=1.0e30, 1..128),
+                from_rate in 1_000_u32..=192_000,
+                to_rate in 1_000_u32..=192_000,
+            ) {
+                let out = resample_linear(&samples, from_rate, to_rate);
+                let expected_len = if from_rate == to_rate {
+                    samples.len()
+                } else {
+                    let ratio = f64::from(from_rate) / f64::from(to_rate);
+                    ((samples.len() as f64) / ratio).round() as usize
+                };
+                prop_assert_eq!(out.len(), expected_len);
+
+                let min_in = samples.iter().copied().fold(f32::INFINITY, f32::min);
+                let max_in = samples.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let tol = max_in.abs().max(min_in.abs()) * 1e-5 + 1e-6;
+                for y in out {
+                    prop_assert!(y.is_finite());
+                    prop_assert!(y >= min_in - tol && y <= max_in + tol);
+                }
+            }
+
+            #[test]
+            fn prop_resample_preserves_constant_signal(
+                val in -1.0_f32..=1.0,
+                len in 1_usize..128,
+                from_rate in 1_000_u32..=96_000,
+                to_rate in 1_000_u32..=96_000,
+            ) {
+                let input = vec![val; len];
+                let out = resample_linear(&input, from_rate, to_rate);
+                for y in out {
+                    prop_assert!((y - val).abs() <= 1e-5);
+                }
+            }
+
+            #[test]
+            fn prop_push_mono_frames_i16_and_u16_framing_and_bounds(
+                i16_data in prop_vec(any::<i16>(), 0..256),
+                u16_data in prop_vec(any::<u16>(), 0..256),
+                channels in 0_usize..=8,
+            ) {
+                let i16_buf = Arc::new(Mutex::new(Vec::new()));
+                push_mono_frames(&i16_buf, &i16_data, channels, i16_to_f32);
+                let i16_out = i16_buf.lock().unwrap();
+                let expected_i16 = i16_data.len().checked_div(channels).unwrap_or(0);
+                prop_assert_eq!(i16_out.len(), expected_i16);
+                for &s in i16_out.iter() {
+                    prop_assert!(s.is_finite() && (-1.0..=1.0).contains(&s));
+                }
+
+                let u16_buf = Arc::new(Mutex::new(Vec::new()));
+                push_mono_frames(&u16_buf, &u16_data, channels, u16_to_f32);
+                let u16_out = u16_buf.lock().unwrap();
+                let expected_u16 = u16_data.len().checked_div(channels).unwrap_or(0);
+                prop_assert_eq!(u16_out.len(), expected_u16);
+                for &s in u16_out.iter() {
+                    prop_assert!(s.is_finite() && (-1.0..=1.0).contains(&s));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_i16_to_f32_bounds() {
+        let s: i16 = kani::any();
+        let y = i16_to_f32(s);
+        assert!(y.is_finite() && (-1.0..=1.0).contains(&y));
+    }
+
+    #[kani::proof]
+    fn proof_u16_to_f32_bounds() {
+        let s: u16 = kani::any();
+        let y = u16_to_f32(s);
+        assert!(y.is_finite() && (-1.0..=1.0).contains(&y));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn proof_resample_linear_safety_and_bounds() {
+        let raw: [f32; 2] = kani::any();
+        kani::assume(raw[0].is_finite() && (-1.0..=1.0).contains(&raw[0]));
+        kani::assume(raw[1].is_finite() && (-1.0..=1.0).contains(&raw[1]));
+
+        let len: usize = kani::any();
+        kani::assume(len <= 2);
+
+        let rates = [0_u32, 8_000, 16_000, 24_000];
+        let from_idx: usize = kani::any();
+        let to_idx: usize = kani::any();
+        kani::assume(from_idx < rates.len() && to_idx < rates.len());
+
+        let out = resample_linear(&raw[..len], rates[from_idx], rates[to_idx]);
+        assert!(out.len() <= 6);
+        for y in out {
+            assert!(y.is_finite() && (-1.000_1..=1.000_1).contains(&y));
+        }
     }
 }
