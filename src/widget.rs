@@ -238,7 +238,7 @@ impl UcapApp {
             toggle_press: Spring1D::new(0.0, 0.11),
             menu_press: Spring1D::new(0.0, 0.11),
             pressed: None,
-            win_focus: win_focus::FocusGuard::default(),
+            win_focus: win_focus::FocusGuard::new(),
         }
     }
 
@@ -1023,6 +1023,10 @@ mod win_focus {
     }
 
     impl FocusGuard {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
         pub fn ensure_attached(&mut self, title: &str) {
             if self.own_hwnd.is_some() {
                 return;
@@ -1282,6 +1286,9 @@ mod win_focus {
     pub struct FocusGuard;
 
     impl FocusGuard {
+        pub fn new() -> Self {
+            Self
+        }
         pub fn ensure_attached(&mut self, _title: &str) {}
         pub fn begin_drag(&mut self, ctx: &egui::Context) {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
