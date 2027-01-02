@@ -9,6 +9,7 @@ on:
 jobs:
   test-and-lint:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
@@ -37,6 +38,7 @@ jobs:
 
   kani:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
