@@ -111,20 +111,114 @@ impl AudioChunkQueue {
     }
 }
 
+/// Pure-Rust `sin`/`cos` for `omega` in `(0, PI)` so Kani never sees foreign `libm` calls.
+fn sin_cos_unit(omega: f64) -> (f64, f64) {
+    use std::f64::consts::PI;
+    // Reflect around PI / 2 so |x| <= PI / 2 for accurate 5-term Taylor evaluation.
+    let (x, cos_sign) = if omega <= PI * 0.5 {
+        (omega, 1.0)
+    } else {
+        (PI - omega, -1.0)
+    };
+    let x2 = x * x;
+    let x3 = x2 * x;
+    let x4 = x2 * x2;
+    let x5 = x4 * x;
+    let x6 = x4 * x2;
+    let x7 = x6 * x;
+    let x8 = x4 * x4;
+    let x9 = x8 * x;
+    let sin_w = x - x3 / 6.0 + x5 / 120.0 - x7 / 5_040.0 + x9 / 362_880.0;
+    let cos_w = (1.0 - x2 / 2.0 + x4 / 24.0 - x6 / 720.0 + x8 / 40_320.0) * cos_sign;
+    (sin_w, cos_w)
+}
+
+struct LowPassBiquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    x1: f64,
+    x2: f64,
+    y1: f64,
+    y2: f64,
+    primed: bool,
+}
+
+impl LowPassBiquad {
+    fn new(from_rate: u32, to_rate: u32) -> Self {
+        use std::f64::consts::{PI, SQRT_2};
+        // 2nd-order Butterworth LPF at 0.45 * target_rate suppresses aliasing above Nyquist.
+        let omega = 2.0 * PI * (0.45 * f64::from(to_rate) / f64::from(from_rate));
+        let (sin_w, cos_w) = sin_cos_unit(omega);
+        let alpha = sin_w / SQRT_2;
+        let a0 = 1.0 + alpha;
+        let b0 = ((1.0 - cos_w) * 0.5) / a0;
+        let b1 = (1.0 - cos_w) / a0;
+        let b2 = b0;
+        let a1 = (-2.0 * cos_w) / a0;
+        let a2 = (1.0 - alpha) / a0;
+        Self {
+            b0,
+            b1,
+            b2,
+            a1,
+            a2,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+            primed: false,
+        }
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn process(&mut self, sample: f32) -> f32 {
+        let x = f64::from(sample);
+        if !self.primed {
+            self.x1 = x;
+            self.x2 = x;
+            self.y1 = x;
+            self.y2 = x;
+            self.primed = true;
+        }
+        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
+            - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y as f32
+    }
+
+    fn reset(&mut self) {
+        self.x1 = 0.0;
+        self.x2 = 0.0;
+        self.y1 = 0.0;
+        self.y2 = 0.0;
+        self.primed = false;
+    }
+}
+
 pub struct StreamingResampler {
     from_rate: u32,
     to_rate: u32,
     buf: Vec<f32>,
     pos: f64,
+    lpf: Option<LowPassBiquad>,
 }
 
 impl StreamingResampler {
-    pub const fn new(from_rate: u32, to_rate: u32) -> Self {
+    pub fn new(from_rate: u32, to_rate: u32) -> Self {
         Self {
             from_rate,
             to_rate,
             buf: Vec::new(),
             pos: 0.0,
+            lpf: (from_rate > to_rate && to_rate > 0)
+                .then(|| LowPassBiquad::new(from_rate, to_rate)),
         }
     }
 
@@ -141,7 +235,12 @@ impl StreamingResampler {
             out.extend_from_slice(input);
             return;
         }
-        self.buf.extend_from_slice(input);
+        if let Some(lpf) = &mut self.lpf {
+            self.buf
+                .extend(input.iter().copied().map(|s| lpf.process(s)));
+        } else {
+            self.buf.extend_from_slice(input);
+        }
         let step = f64::from(self.from_rate) / f64::from(self.to_rate);
         while (self.pos.floor() as usize) + 1 < self.buf.len() {
             let idx = self.pos.floor() as usize;
@@ -179,6 +278,9 @@ impl StreamingResampler {
         }
         self.buf.clear();
         self.pos = 0.0;
+        if let Some(lpf) = &mut self.lpf {
+            lpf.reset();
+        }
     }
 }
 
@@ -432,10 +534,11 @@ mod tests {
 
                 let min_in = samples.iter().copied().fold(f32::INFINITY, f32::min);
                 let max_in = samples.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let tol = max_in.abs().max(min_in.abs()) * 1e-5 + 1e-6;
+                // 2nd-order Butterworth LPF (fc <= 0.45 * fs) is BIBO-stable with L1 gain < 2.0.
+                let max_abs = max_in.abs().max(min_in.abs());
                 for y in out {
                     prop_assert!(y.is_finite());
-                    prop_assert!(y >= min_in - tol && y <= max_in + tol);
+                    prop_assert!(y.abs() <= max_abs * 2.0 + 1e-6);
                 }
             }
 
@@ -507,6 +610,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn downsampling_attenuates_high_frequency_aliasing() {
+        use std::f64::consts::PI;
+
+        let sine_48k = |freq: f64| -> Vec<f32> {
+            (0..4_800)
+                .map(|i| {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let s = (2.0 * PI * freq * f64::from(i) / 48_000.0).sin() as f32;
+                    s
+                })
+                .collect()
+        };
+        let rms = |xs: &[f32]| -> f64 {
+            #[allow(clippy::cast_precision_loss)]
+            let mean_sq =
+                xs.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / (xs.len() as f64);
+            mean_sq.sqrt()
+        };
+
+        let high = sine_48k(18_000.0);
+        let high_out = resample_once(&high, 48_000, 16_000);
+        assert!(
+            rms(&high_out) < 0.18 * rms(&high),
+            "expected >15 dB attenuation at 18 kHz"
+        );
+
+        let speech = sine_48k(1_000.0);
+        let speech_out = resample_once(&speech, 48_000, 16_000);
+        assert!(
+            rms(&speech_out) > 0.90 * rms(&speech),
+            "expected 1 kHz speech band to pass through"
+        );
     }
 
     #[test]
@@ -605,7 +743,7 @@ mod kani_proofs {
         down.finish(&mut down_out);
         assert_eq!(down_out.len(), 2);
         for &y in &down_out {
-            assert!(y.is_finite() && (-1.000_1..=1.000_1).contains(&y));
+            assert!(y.is_finite() && (-1.2..=1.2).contains(&y));
         }
     }
 }
