@@ -1,8 +1,11 @@
 //! Non-blocking dictation controller shared by CLI and GUI frontends.
 
 use crate::InjectMode;
-use crate::asr::{AsrEngine, Transcriber};
-use crate::audio::{ActiveCapture, AudioSource, DefaultAudioSource};
+use crate::asr::{AsrEngine, TranscribeSession, Transcriber};
+use crate::audio::{
+    ActiveCapture, AudioChunkQueue, AudioSource, ChunkStatus, DefaultAudioSource,
+    StreamingResampler,
+};
 use crate::inject::{DefaultInjector, TextInjector};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -116,16 +119,24 @@ impl<S: AudioSource, T: Transcriber, I: TextInjector> Controller<S, T, I> {
         ) {
             ToggleAction::StopCapture => {
                 if let Some(capture) = self.capture.take() {
-                    self.finish_capture(capture);
+                    // Mark transcribing and emit event BEFORE stopping capture so the worker
+                    // cannot finish and reset state to Idle out of order.
+                    self.transcribing.store(true, Ordering::Release);
+                    let _ = self
+                        .tx
+                        .send(EngineEvent::StateChanged(DictationState::Transcribing));
+                    capture.stop();
                 }
             }
             ToggleAction::IgnoreBusy => {}
             ToggleAction::StartCapture => match self.audio_source.start() {
                 Ok(capture) => {
+                    let queue = capture.chunk_queue();
                     self.capture = Some(capture);
                     let _ = self
                         .tx
                         .send(EngineEvent::StateChanged(DictationState::Listening));
+                    self.spawn_streaming_worker(queue);
                 }
                 Err(err) => {
                     let _ = self.tx.send(EngineEvent::Error(format!(
@@ -152,13 +163,7 @@ impl<S: AudioSource, T: Transcriber, I: TextInjector> Controller<S, T, I> {
         self.rx.recv_timeout(timeout)
     }
 
-    fn finish_capture(&self, capture: S::Capture) {
-        self.transcribing.store(true, Ordering::Release);
-        let _ = self
-            .tx
-            .send(EngineEvent::StateChanged(DictationState::Transcribing));
-
-        let samples = capture.stop_and_take_16k();
+    fn spawn_streaming_worker(&self, queue: Arc<AudioChunkQueue>) {
         let engine = Arc::clone(&self.engine);
         let injector = Arc::clone(&self.injector);
         let transcribing = Arc::clone(&self.transcribing);
@@ -166,7 +171,34 @@ impl<S: AudioSource, T: Transcriber, I: TextInjector> Controller<S, T, I> {
         let cfg = self.config.clone();
 
         thread::spawn(move || {
-            let text = engine.transcribe(&samples, &[cfg.lang.as_str()]);
+            let mut session = engine.start_session(&[cfg.lang.as_str()]);
+            let mut resampler = StreamingResampler::new(queue.input_rate(), tinyasr::SAMPLE_RATE);
+            let mut raw_chunk = Vec::new();
+            let mut pcm_16k = Vec::new();
+
+            loop {
+                let status = queue.wait_chunk(&mut raw_chunk);
+                if status == ChunkStatus::Aborted {
+                    return;
+                }
+                if !raw_chunk.is_empty() {
+                    pcm_16k.clear();
+                    resampler.push(&raw_chunk, &mut pcm_16k);
+                    if !pcm_16k.is_empty() {
+                        session.push(&pcm_16k);
+                    }
+                }
+                if status == ChunkStatus::Stopped {
+                    pcm_16k.clear();
+                    resampler.finish(&mut pcm_16k);
+                    if !pcm_16k.is_empty() {
+                        session.push(&pcm_16k);
+                    }
+                    break;
+                }
+            }
+
+            let text = session.finish();
             if !text.is_empty()
                 && let Err(err) = injector.inject(&text, cfg.inject_mode, cfg.restore_clipboard)
             {
@@ -185,11 +217,21 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    struct FakeCapture(Vec<f32>);
+    struct FakeCapture(Arc<AudioChunkQueue>);
 
     impl ActiveCapture for FakeCapture {
-        fn stop_and_take_16k(self) -> Vec<f32> {
-            self.0
+        fn chunk_queue(&self) -> Arc<AudioChunkQueue> {
+            Arc::clone(&self.0)
+        }
+
+        fn stop(self) {
+            self.0.close_stopped();
+        }
+    }
+
+    impl Drop for FakeCapture {
+        fn drop(&mut self) {
+            self.0.close_aborted_if_open();
         }
     }
 
@@ -197,6 +239,18 @@ mod tests {
         start_count: usize,
         samples: Vec<f32>,
         fail_msg: Option<String>,
+        last_queue: Option<Arc<AudioChunkQueue>>,
+    }
+
+    impl FakeAudioSource {
+        fn new(samples: Vec<f32>, fail_msg: Option<String>) -> Self {
+            Self {
+                start_count: 0,
+                samples,
+                fail_msg,
+                last_queue: None,
+            }
+        }
     }
 
     impl AudioSource for FakeAudioSource {
@@ -207,7 +261,40 @@ mod tests {
             if let Some(msg) = &self.fail_msg {
                 return Err(msg.clone());
             }
-            Ok(FakeCapture(self.samples.clone()))
+            let queue = AudioChunkQueue::new(tinyasr::SAMPLE_RATE);
+            if !self.samples.is_empty() {
+                queue.push_samples(&self.samples);
+            }
+            self.last_queue = Some(Arc::clone(&queue));
+            Ok(FakeCapture(queue))
+        }
+    }
+
+    struct FakeSession<'a> {
+        owner: &'a FakeTranscriber,
+        langs: Vec<String>,
+        pushed_len: usize,
+    }
+
+    impl TranscribeSession for FakeSession<'_> {
+        fn push(&mut self, samples_16k: &[f32]) {
+            self.pushed_len += samples_16k.len();
+            if let Some(on_push) = &self.owner.on_push {
+                let _ = on_push.send(samples_16k.len());
+            }
+        }
+
+        fn finish(self) -> String {
+            self.owner
+                .seen
+                .lock()
+                .unwrap()
+                .push((self.pushed_len, self.langs));
+            if let Some((entered, unblock)) = &self.owner.gate {
+                let _ = entered.send(());
+                let _ = unblock.lock().unwrap().recv();
+            }
+            self.owner.result.clone()
         }
     }
 
@@ -215,19 +302,21 @@ mod tests {
         result: String,
         seen: Mutex<Vec<(usize, Vec<String>)>>,
         gate: Option<(mpsc::SyncSender<()>, Mutex<mpsc::Receiver<()>>)>,
+        on_push: Option<mpsc::SyncSender<usize>>,
     }
 
     impl Transcriber for FakeTranscriber {
-        fn transcribe(&self, samples_16k: &[f32], langs: &[&str]) -> String {
-            self.seen.lock().unwrap().push((
-                samples_16k.len(),
-                langs.iter().map(|s| (*s).into()).collect(),
-            ));
-            if let Some((entered, unblock)) = &self.gate {
-                let _ = entered.send(());
-                let _ = unblock.lock().unwrap().recv();
+        type Session<'a>
+            = FakeSession<'a>
+        where
+            Self: 'a;
+
+        fn start_session<'a>(&'a self, langs: &[&str]) -> Self::Session<'a> {
+            FakeSession {
+                owner: self,
+                langs: langs.iter().map(|s| (*s).into()).collect(),
+                pushed_len: 0,
             }
-            self.result.clone()
         }
     }
 
@@ -264,15 +353,12 @@ mod tests {
 
     #[test]
     fn full_cycle_idle_listening_transcribing_idle_and_injects() {
-        let source = FakeAudioSource {
-            start_count: 0,
-            samples: vec![0.1, 0.2, 0.3],
-            fail_msg: None,
-        };
+        let source = FakeAudioSource::new(vec![0.1, 0.2, 0.3], None);
         let transcriber = Arc::new(FakeTranscriber {
             result: "Halo dunia".into(),
             seen: Mutex::new(Vec::new()),
             gate: None,
+            on_push: None,
         });
         let injector = Arc::new(FakeInjector {
             calls: Mutex::new(Vec::new()),
@@ -321,16 +407,105 @@ mod tests {
     }
 
     #[test]
+    fn streams_audio_chunks_live_while_listening() {
+        let (push_tx, push_rx) = mpsc::sync_channel(4);
+        let source = FakeAudioSource::new(vec![], None);
+        let transcriber = Arc::new(FakeTranscriber {
+            result: "live".into(),
+            seen: Mutex::new(Vec::new()),
+            gate: None,
+            on_push: Some(push_tx),
+        });
+        let injector = Arc::new(FakeInjector {
+            calls: Mutex::new(Vec::new()),
+            fail_msg: None,
+        });
+
+        let mut controller = Controller::with_backends(
+            source,
+            Arc::clone(&transcriber),
+            Arc::clone(&injector),
+            config(),
+        );
+        let timeout = Duration::from_secs(2);
+
+        controller.toggle();
+        assert_eq!(controller.state(), DictationState::Listening);
+        let queue = controller.audio_source.last_queue.clone().unwrap();
+
+        queue.push_samples(&[0.1, 0.2]);
+        assert_eq!(push_rx.recv_timeout(timeout).unwrap(), 2);
+        queue.push_samples(&[0.3, 0.4, 0.5]);
+        assert_eq!(push_rx.recv_timeout(timeout).unwrap(), 3);
+        assert_eq!(controller.state(), DictationState::Listening);
+
+        controller.toggle();
+        assert_eq!(
+            controller.recv_timeout(timeout).unwrap(),
+            EngineEvent::StateChanged(DictationState::Listening)
+        );
+        assert_eq!(
+            controller.recv_timeout(timeout).unwrap(),
+            EngineEvent::StateChanged(DictationState::Transcribing)
+        );
+        assert_eq!(
+            controller.recv_timeout(timeout).unwrap(),
+            EngineEvent::Transcribed("live".into())
+        );
+        assert_eq!(
+            controller.recv_timeout(timeout).unwrap(),
+            EngineEvent::StateChanged(DictationState::Idle)
+        );
+
+        assert_eq!(
+            *transcriber.seen.lock().unwrap(),
+            vec![(5, vec!["id".into()])]
+        );
+        assert_eq!(
+            *injector.calls.lock().unwrap(),
+            vec![("live".into(), InjectMode::SimulatedTyping, false)]
+        );
+    }
+
+    #[test]
+    fn dropping_controller_while_listening_aborts_without_injecting() {
+        let (push_tx, push_rx) = mpsc::sync_channel(1);
+        let source = FakeAudioSource::new(vec![0.1, 0.2], None);
+        let transcriber = Arc::new(FakeTranscriber {
+            result: "should not inject".into(),
+            seen: Mutex::new(Vec::new()),
+            gate: None,
+            on_push: Some(push_tx),
+        });
+        let injector = Arc::new(FakeInjector {
+            calls: Mutex::new(Vec::new()),
+            fail_msg: None,
+        });
+
+        let mut controller = Controller::with_backends(
+            source,
+            Arc::clone(&transcriber),
+            Arc::clone(&injector),
+            config(),
+        );
+        controller.toggle();
+        assert_eq!(push_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+        drop(controller);
+
+        // Give the worker thread a moment to observe Abort and exit cleanly.
+        thread::sleep(Duration::from_millis(20));
+        assert!(injector.calls.lock().unwrap().is_empty());
+        assert!(transcriber.seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn audio_start_failure_emits_error_and_stays_idle() {
-        let source = FakeAudioSource {
-            start_count: 0,
-            samples: vec![],
-            fail_msg: Some("no mic".into()),
-        };
+        let source = FakeAudioSource::new(vec![], Some("no mic".into()));
         let transcriber = Arc::new(FakeTranscriber {
             result: String::new(),
             seen: Mutex::new(Vec::new()),
             gate: None,
+            on_push: None,
         });
         let injector = Arc::new(FakeInjector {
             calls: Mutex::new(Vec::new()),
@@ -354,15 +529,12 @@ mod tests {
         let (entered_tx, entered_rx) = mpsc::sync_channel(1);
         let (unblock_tx, unblock_rx) = mpsc::sync_channel(1);
 
-        let source = FakeAudioSource {
-            start_count: 0,
-            samples: vec![0.5],
-            fail_msg: None,
-        };
+        let source = FakeAudioSource::new(vec![0.5], None);
         let transcriber = Arc::new(FakeTranscriber {
             result: "done".into(),
             seen: Mutex::new(Vec::new()),
             gate: Some((entered_tx, Mutex::new(unblock_rx))),
+            on_push: None,
         });
         let injector = Arc::new(FakeInjector {
             calls: Mutex::new(Vec::new()),
@@ -404,15 +576,12 @@ mod tests {
 
     #[test]
     fn empty_transcript_skips_injection_and_returns_to_idle() {
-        let source = FakeAudioSource {
-            start_count: 0,
-            samples: vec![0.0],
-            fail_msg: None,
-        };
+        let source = FakeAudioSource::new(vec![0.0], None);
         let transcriber = Arc::new(FakeTranscriber {
             result: String::new(),
             seen: Mutex::new(Vec::new()),
             gate: None,
+            on_push: None,
         });
         let injector = Arc::new(FakeInjector {
             calls: Mutex::new(Vec::new()),
@@ -446,15 +615,12 @@ mod tests {
 
     #[test]
     fn injection_failure_emits_error_and_still_recovers_to_idle() {
-        let source = FakeAudioSource {
-            start_count: 0,
-            samples: vec![0.2],
-            fail_msg: None,
-        };
+        let source = FakeAudioSource::new(vec![0.2], None);
         let transcriber = Arc::new(FakeTranscriber {
             result: "text".into(),
             seen: Mutex::new(Vec::new()),
             gate: None,
+            on_push: None,
         });
         let injector = Arc::new(FakeInjector {
             calls: Mutex::new(Vec::new()),
@@ -507,7 +673,30 @@ mod tests {
                 if self.fail_next {
                     Err("mic busy".into())
                 } else {
-                    Ok(FakeCapture(vec![0.1]))
+                    let queue = AudioChunkQueue::new(tinyasr::SAMPLE_RATE);
+                    queue.push_samples(&[0.1]);
+                    Ok(FakeCapture(queue))
+                }
+            }
+        }
+
+        struct DynamicSession<'a> {
+            owner: &'a DynamicTranscriber,
+        }
+
+        impl TranscribeSession for DynamicSession<'_> {
+            fn push(&mut self, _samples_16k: &[f32]) {}
+
+            fn finish(self) -> String {
+                let gate = self.owner.gate.lock().unwrap().take();
+                if let Some((entered, unblock)) = gate {
+                    let _ = entered.send(());
+                    let _ = unblock.recv();
+                }
+                if *self.owner.next_non_empty.lock().unwrap() {
+                    "ok".into()
+                } else {
+                    String::new()
                 }
             }
         }
@@ -518,17 +707,13 @@ mod tests {
         }
 
         impl Transcriber for DynamicTranscriber {
-            fn transcribe(&self, _samples_16k: &[f32], _langs: &[&str]) -> String {
-                let gate = self.gate.lock().unwrap().take();
-                if let Some((entered, unblock)) = gate {
-                    let _ = entered.send(());
-                    let _ = unblock.recv();
-                }
-                if *self.next_non_empty.lock().unwrap() {
-                    "ok".into()
-                } else {
-                    String::new()
-                }
+            type Session<'a>
+                = DynamicSession<'a>
+            where
+                Self: 'a;
+
+            fn start_session<'a>(&'a self, _langs: &[&str]) -> Self::Session<'a> {
+                DynamicSession { owner: self }
             }
         }
 
