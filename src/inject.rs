@@ -76,6 +76,10 @@ pub fn inject_text(
     mode: InjectMode,
     restore_clipboard: bool,
 ) -> Result<(), Box<dyn Error>> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    wait_for_modifiers_released();
     inject_with(
         text,
         mode,
@@ -85,6 +89,24 @@ pub fn inject_text(
         thread::sleep,
     )
 }
+
+#[cfg(target_os = "windows")]
+fn wait_for_modifiers_released() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU};
+    for _ in 0..30 {
+        // SAFETY: `GetAsyncKeyState` takes a valid virtual-key code and has no pointer preconditions.
+        let held = unsafe {
+            GetAsyncKeyState(i32::from(VK_CONTROL)) < 0 || GetAsyncKeyState(i32::from(VK_MENU)) < 0
+        };
+        if !held {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn wait_for_modifiers_released() {}
 
 fn inject_with<K: KeyboardOps, C: ClipboardOps>(
     text: &str,
