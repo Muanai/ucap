@@ -56,8 +56,14 @@ impl AsrEngine {
             asr: &asr_bytes,
             vad: &vad_bytes,
         };
-        let models = tinyasr::Models::load(files)?;
+        let mut models = tinyasr::Models::load(files)?;
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
+        models.set_threads(threads);
         Ok(Self { models })
+    }
+
+    pub fn langs(&self) -> Vec<&str> {
+        self.models.langs()
     }
 
     pub fn transcribe(&self, samples_16k: &[f32], langs: &[&str]) -> String {
@@ -72,8 +78,13 @@ impl Transcriber for AsrEngine {
         Self: 'a;
 
     fn start_session<'a>(&'a self, langs: &[&str]) -> Self::Session<'a> {
+        let started = std::time::Instant::now();
+        let options = tinyasr::Options {
+            clock: Some(Box::new(move || started.elapsed().as_secs_f64())),
+            ..tinyasr::Options::default()
+        };
         AsrSession {
-            session: tinyasr::Session::new(&self.models, langs, tinyasr::Options::default()),
+            session: tinyasr::Session::new(&self.models, langs, options),
             words: Vec::new(),
         }
     }
