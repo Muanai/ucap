@@ -7,34 +7,54 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ucap::InjectMode;
 use ucap::asr::AsrEngine;
 use ucap::controller::{Controller, DictationState, EngineEvent};
 
 const WINDOW_TITLE: &str = "Ucap";
-// Spacing & shape tokens from DESIGN.md (8px base scale, concentric pill geometry: 28 - 20 = 8).
-const SPACING_XXS: f32 = 8.0;
-const PILL_WIDTH: f32 = 368.0; // 8 + 100 + 8 + 116 + 8 + 72 + 8 + 40 + 8
-const PILL_HEIGHT: f32 = 56.0; // search-pill height
-const PILL_RADIUS: u8 = 28; // {rounded.full} for 56px pill
-const CONTROL_HEIGHT: f32 = 40.0; // button-secondary & button-icon-circle height
-const CONTROL_RADIUS: u8 = 20; // {rounded.full} for 40px controls
-const DROPDOWN_GAP: f32 = SPACING_XXS; // 8px gap between pill and dropdown card
-const MENU_RADIUS: u8 = 6; // {rounded.sm} for content cards
-const ROW_RADIUS: u8 = 4; // {rounded.xs} for row highlight
-const DROPDOWN_ROW_HEIGHT: f32 = 36.0; // category-chip row height
-const DROPDOWN_ROW_GAP: f32 = 4.0;
-const LABEL_FONT_SIZE: f32 = 14.0; // {typography.label}
+// Compact concentric pill geometry: outer radius 18 - inner control radius 14 = 4px padding.
+const PILL_WIDTH: f32 = 144.0; // 4 + 22 (grip) + 80 (toggle) + 6 + 28 (menu) + 4
+const PILL_HEIGHT: f32 = 36.0; // 4 + 28 + 4
+const PILL_RADIUS: u8 = 18;
+const CONTROL_HEIGHT: f32 = 28.0;
+const CONTROL_RADIUS: u8 = 14;
+const GRIP_WIDTH: f32 = 22.0;
+const GRIP_CENTER_OFFSET_X: f32 = 14.0; // ~9px clear of left curve and ~9px clear of Dictate button
+const PILL_PAD: f32 = 4.0;
+const PILL_GAP: f32 = 6.0;
 
-// Color tokens from DESIGN.md (near-monochrome Ink / Paper / Soft Cloud / Hairline).
-const COLOR_INK: Color32 = Color32::from_rgb(0, 0, 0); // #000000
-const COLOR_CANVAS: Color32 = Color32::from_rgb(255, 255, 255); // #ffffff
-const COLOR_SOFT_CLOUD: Color32 = Color32::from_rgb(241, 241, 241); // #f1f1f1
-const COLOR_SOFT_CLOUD_HOVER: Color32 = Color32::from_rgb(232, 232, 234);
-const COLOR_HAIRLINE: Color32 = Color32::from_rgb(229, 231, 235); // #e5e7eb
-const COLOR_CHARCOAL: Color32 = Color32::from_rgb(51, 51, 51); // #333333
-const COLOR_ASH: Color32 = Color32::from_rgb(112, 112, 112); // #707070
+const MENU_WIDTH: f32 = 156.0;
+const MENU_GAP: f32 = 6.0;
+const MENU_RADIUS: u8 = 12;
+const MENU_PAD: f32 = 8.0;
+const MENU_ROW_HEIGHT: f32 = 28.0;
+const MENU_ROW_GAP: f32 = 2.0;
+const MENU_HEADER_HEIGHT: f32 = 14.0;
+const MENU_DIVIDER_HEIGHT: f32 = 11.0; // 5px top + 1px line + 5px bottom
+const MAX_VISIBLE_LANGS: usize = 5;
+const LABEL_FONT_SIZE: f32 = 12.5;
+const STATUS_NOTE_TTL: Duration = Duration::from_millis(2500);
+
+// Uniform opaque smoked-charcoal palette (avoids uneven alpha overlays on WGL/DWM).
+const COLOR_INK: Color32 = Color32::from_rgb(248, 249, 252);
+const COLOR_CHARCOAL: Color32 = Color32::from_rgb(212, 216, 224);
+const COLOR_STEEL: Color32 = Color32::from_rgb(148, 154, 166);
+const COLOR_ASH: Color32 = Color32::from_rgb(112, 118, 128);
+const COLOR_ON_LIGHT: Color32 = Color32::from_rgb(18, 20, 24);
+const COLOR_LISTENING: Color32 = Color32::from_rgb(224, 86, 86);
+const COLOR_STOP_BUSY: Color32 = Color32::from_rgb(138, 52, 56);
+const COLOR_STOP_BUSY_TEXT: Color32 = Color32::from_rgb(206, 174, 176);
+const COLOR_DESTRUCTIVE_HOVER: Color32 = Color32::from_rgb(242, 130, 130);
+const COLOR_SURFACE_PILL: Color32 = Color32::from_rgb(28, 30, 36);
+const COLOR_SURFACE_MENU: Color32 = Color32::from_rgb(22, 24, 30);
+const COLOR_BORDER: Color32 = Color32::from_rgb(56, 60, 70);
+const COLOR_CHIP: Color32 = Color32::from_rgb(40, 43, 52);
+const COLOR_CHIP_HOVER: Color32 = Color32::from_rgb(52, 56, 68);
+const COLOR_CHIP_PRESS: Color32 = Color32::from_rgb(64, 68, 82);
+const COLOR_ACTIVE: Color32 = Color32::from_rgb(54, 58, 70);
+const COLOR_DIVIDER: Color32 = Color32::from_rgb(44, 48, 58);
+const COLOR_WHITE: Color32 = Color32::WHITE;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LanguageOption {
@@ -50,10 +70,11 @@ pub fn run_widget(
     vad_path: PathBuf,
     hotkey_id: u32,
 ) -> Result<(), Box<dyn Error>> {
+    let init_size = initial_window_size(lang_options.len());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(WINDOW_TITLE)
-            .with_inner_size([PILL_WIDTH, PILL_HEIGHT])
+            .with_inner_size([init_size.x, init_size.y])
             .with_decorations(false)
             .with_transparent(true)
             .with_resizable(false)
@@ -67,9 +88,9 @@ pub fn run_widget(
         WINDOW_TITLE,
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_theme(egui::Theme::Light);
+            cc.egui_ctx.set_theme(egui::Theme::Dark);
             cc.egui_ctx
-                .set_visuals_of(egui::Theme::Light, design_visuals());
+                .set_visuals_of(egui::Theme::Dark, design_visuals());
             Ok(Box::new(UcapApp::new(
                 controller,
                 lang_options,
@@ -84,27 +105,78 @@ pub fn run_widget(
 }
 
 fn design_visuals() -> egui::Visuals {
-    let mut visuals = egui::Visuals::light();
+    let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = Color32::TRANSPARENT;
-    visuals.window_fill = COLOR_CANVAS;
-    visuals.window_stroke = Stroke::new(1.0, COLOR_HAIRLINE);
+    visuals.window_fill = COLOR_SURFACE_MENU;
+    visuals.window_stroke = Stroke::new(1.0, COLOR_BORDER);
     visuals.override_text_color = Some(COLOR_INK);
-    visuals.selection.bg_fill = COLOR_SOFT_CLOUD;
+    visuals.selection.bg_fill = COLOR_CHIP;
     visuals.selection.stroke = Stroke::new(1.0, COLOR_INK);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, COLOR_CHARCOAL);
-    visuals.widgets.inactive.bg_fill = COLOR_SOFT_CLOUD;
-    visuals.widgets.inactive.weak_bg_fill = COLOR_SOFT_CLOUD;
+    visuals.widgets.inactive.bg_fill = COLOR_CHIP;
+    visuals.widgets.inactive.weak_bg_fill = COLOR_CHIP;
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, COLOR_INK);
     visuals.widgets.inactive.bg_stroke = Stroke::NONE;
-    visuals.widgets.hovered.bg_fill = COLOR_SOFT_CLOUD_HOVER;
-    visuals.widgets.hovered.weak_bg_fill = COLOR_SOFT_CLOUD_HOVER;
+    visuals.widgets.hovered.bg_fill = COLOR_CHIP_HOVER;
+    visuals.widgets.hovered.weak_bg_fill = COLOR_CHIP_HOVER;
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, COLOR_INK);
     visuals.widgets.hovered.bg_stroke = Stroke::NONE;
-    visuals.widgets.active.bg_fill = COLOR_HAIRLINE;
-    visuals.widgets.active.weak_bg_fill = COLOR_HAIRLINE;
+    visuals.widgets.active.bg_fill = COLOR_ACTIVE;
+    visuals.widgets.active.weak_bg_fill = COLOR_ACTIVE;
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, COLOR_INK);
     visuals.widgets.active.bg_stroke = Stroke::NONE;
     visuals
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Spring1D {
+    value: f32,
+    velocity: f32,
+    response: f32,
+}
+
+impl Spring1D {
+    const fn new(initial: f32, response: f32) -> Self {
+        Self {
+            value: initial,
+            velocity: 0.0,
+            response,
+        }
+    }
+
+    /// Analytical critically-damped spring step (`damping_ratio = 1.0`, no overshoot).
+    /// Returns `true` while still moving so the caller can request `VSync` repaints.
+    fn step(&mut self, target: f32, dt: f32, reduced_motion: bool) -> bool {
+        if reduced_motion {
+            self.value = target;
+            self.velocity = 0.0;
+            return false;
+        }
+        let dt = dt.clamp(0.0, 0.05);
+        if (self.value - target).abs() < 0.001 && self.velocity.abs() < 0.01 {
+            self.value = target;
+            self.velocity = 0.0;
+            return false;
+        }
+        let omega = std::f32::consts::TAU / self.response.max(0.01);
+        let x0 = self.value - target;
+        let decay = (-omega * dt).exp();
+        let c2 = self.velocity + omega * x0;
+        self.value = target + (x0 + c2 * dt) * decay;
+        self.velocity = (self.velocity - omega * c2 * dt) * decay;
+        if (self.value - target).abs() < 0.001 && self.velocity.abs() < 0.01 {
+            self.value = target;
+            self.velocity = 0.0;
+            return false;
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PressedButton {
+    Toggle,
+    Menu,
 }
 
 struct UcapApp {
@@ -113,9 +185,20 @@ struct UcapApp {
     engines: HashMap<PathBuf, Arc<AsrEngine>>,
     vad_path: PathBuf,
     hotkey_id: u32,
-    status_note: Option<String>,
-    lang_menu_open: bool,
-    last_height: f32,
+    status_note: Option<(String, Instant)>,
+    menu_open: bool,
+    #[cfg(not(target_os = "windows"))]
+    last_size: Vec2,
+    reduced_motion: bool,
+    last_frame: Instant,
+    menu_btn_blend: Spring1D,
+    menu_content_spring: Spring1D,
+    mode_thumb: Spring1D,
+    listening_blend: Spring1D,
+    busy_blend: Spring1D,
+    toggle_press: Spring1D,
+    menu_press: Spring1D,
+    pressed: Option<PressedButton>,
     win_focus: win_focus::FocusGuard,
 }
 
@@ -128,6 +211,11 @@ impl UcapApp {
         vad_path: PathBuf,
         hotkey_id: u32,
     ) -> Self {
+        let initial_mode = if controller.config().inject_mode == InjectMode::SimulatedTyping {
+            1.0
+        } else {
+            0.0
+        };
         let mut engines = HashMap::new();
         engines.insert(initial_model_path, initial_engine);
         Self {
@@ -137,10 +225,28 @@ impl UcapApp {
             vad_path,
             hotkey_id,
             status_note: None,
-            lang_menu_open: false,
-            last_height: PILL_HEIGHT,
+            menu_open: false,
+            #[cfg(not(target_os = "windows"))]
+            last_size: Vec2::new(PILL_WIDTH, PILL_HEIGHT),
+            reduced_motion: win_focus::prefers_reduced_motion(),
+            last_frame: Instant::now(),
+            menu_btn_blend: Spring1D::new(0.0, 0.18),
+            menu_content_spring: Spring1D::new(1.0, 0.18),
+            mode_thumb: Spring1D::new(initial_mode, 0.20),
+            listening_blend: Spring1D::new(0.0, 0.22),
+            busy_blend: Spring1D::new(0.0, 0.16),
+            toggle_press: Spring1D::new(0.0, 0.11),
+            menu_press: Spring1D::new(0.0, 0.11),
+            pressed: None,
             win_focus: win_focus::FocusGuard::default(),
         }
+    }
+
+    fn set_menu_open(&mut self, open: bool) {
+        if open && !self.menu_open {
+            self.menu_content_spring = Spring1D::new(0.0, 0.18);
+        }
+        self.menu_open = open;
     }
 
     fn select_language_option(&mut self, opt: &LanguageOption) {
@@ -167,64 +273,102 @@ impl UcapApp {
             }
             Err(err) => {
                 eprintln!("Failed to load model {}: {err}", opt.model_path.display());
-                self.status_note = Some("Load err".into());
+                self.status_note = Some(("Load err".into(), Instant::now()));
             }
         }
     }
 
-    fn draw_language_dropdown(&mut self, ui: &mut egui::Ui, menu_height: f32) {
+    fn draw_menu(&mut self, ui: &mut egui::Ui, can_edit_cfg: bool, suppress_clicks: bool) {
+        let ctx = ui.ctx().clone();
+        let menu_h = menu_card_height(self.lang_options.len());
         let (menu_rect, _) =
-            ui.allocate_exact_size(Vec2::new(PILL_WIDTH, menu_height), egui::Sense::hover());
-        ui.painter().rect(
-            menu_rect.shrink(0.5),
-            CornerRadius::same(MENU_RADIUS),
-            COLOR_CANVAS,
-            Stroke::new(1.0, COLOR_HAIRLINE),
-            egui::StrokeKind::Inside,
+            ui.allocate_exact_size(Vec2::new(MENU_WIDTH, menu_h), egui::Sense::hover());
+        paint_surface(ui.painter(), menu_rect, MENU_RADIUS, COLOR_SURFACE_MENU);
+        let menu_bg = ui.interact(
+            menu_rect,
+            ui.scope_id().with("ucap_menu_drag"),
+            egui::Sense::click_and_drag(),
         );
+        let start_menu_drag = menu_bg.drag_started();
 
         let current_lang = self.controller.config().lang.clone();
-        let mut picked: Option<LanguageOption> = None;
+        let current_mode = self.controller.config().inject_mode;
+        let inner_w = MENU_WIDTH - MENU_PAD * 2.0;
+        let slide_y = (1.0 - self.menu_content_spring.value) * -4.0;
+        let content_rect = egui::Rect::from_min_size(
+            egui::pos2(menu_rect.left(), menu_rect.top() + slide_y),
+            Vec2::new(MENU_WIDTH, menu_h),
+        )
+        .shrink(MENU_PAD);
+        let mut picked_lang: Option<LanguageOption> = None;
 
-        let inner_rect = menu_rect.shrink(SPACING_XXS);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(0.0, DROPDOWN_ROW_GAP);
-            ui.spacing_mut().button_padding = Vec2::new(12.0, 8.0);
-            egui::ScrollArea::vertical()
-                .max_height((menu_height - SPACING_XXS * 2.0).max(0.0))
-                .show(ui, |ui| {
-                    ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-                        for opt in &self.lang_options {
-                            let selected = opt.lang.eq_ignore_ascii_case(&current_lang);
-                            let mut text = egui::RichText::new(language_display_name(&opt.lang))
-                                .size(LABEL_FONT_SIZE)
-                                .color(if selected { COLOR_INK } else { COLOR_CHARCOAL });
-                            if selected {
-                                text = text.strong();
-                            }
-                            let row = egui::Button::new(text)
-                                .fill(if selected {
-                                    COLOR_SOFT_CLOUD
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(ROW_RADIUS))
-                                .min_size(Vec2::new(
-                                    PILL_WIDTH - SPACING_XXS * 2.0,
-                                    DROPDOWN_ROW_HEIGHT,
-                                ));
-                            if ui.add(row).clicked() {
-                                picked = Some(opt.clone());
-                            }
-                        }
-                    });
-                });
+        ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+            ui.set_clip_rect(menu_rect.shrink(2.0));
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+            if !self.lang_options.is_empty() {
+                draw_menu_header(ui, inner_w, "LANGUAGE");
+                ui.add_space(4.0);
+                picked_lang = draw_language_rows(
+                    ui,
+                    inner_w,
+                    &self.lang_options,
+                    &current_lang,
+                    can_edit_cfg,
+                );
+                draw_menu_divider(ui, inner_w);
+            }
+
+            draw_menu_header(ui, inner_w, "OUTPUT");
+            ui.add_space(4.0);
+            if let Some(new_mode) = draw_mode_segment(
+                ui,
+                inner_w,
+                current_mode,
+                self.mode_thumb.value,
+                can_edit_cfg,
+            ) {
+                self.controller.set_inject_mode(new_mode);
+            }
+
+            draw_menu_divider(ui, inner_w);
+
+            let (quit_rect, quit_resp) =
+                ui.allocate_exact_size(Vec2::new(inner_w, MENU_ROW_HEIGHT), egui::Sense::click());
+            let quit_down = quit_resp.is_pointer_button_down_on();
+            if quit_resp.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if quit_down {
+                ui.painter()
+                    .rect_filled(quit_rect, CornerRadius::same(6), COLOR_CHIP_PRESS);
+            } else if quit_resp.hovered() {
+                ui.painter()
+                    .rect_filled(quit_rect, CornerRadius::same(6), COLOR_CHIP_HOVER);
+            }
+            let quit_color = if quit_resp.hovered() || quit_down {
+                COLOR_DESTRUCTIVE_HOVER
+            } else {
+                COLOR_LISTENING
+            };
+            ui.painter().text(
+                egui::pos2(quit_rect.left() + 8.0, quit_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "Quit Ucap",
+                egui::FontId::proportional(LABEL_FONT_SIZE),
+                quit_color,
+            );
+            if !suppress_clicks && quit_resp.clicked() {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
         });
 
-        if let Some(opt) = picked {
+        if let Some(opt) = picked_lang {
             self.select_language_option(&opt);
-            self.lang_menu_open = false;
+            self.set_menu_open(false);
+        }
+        if start_menu_drag {
+            self.win_focus.begin_drag(&ctx);
         }
     }
 
@@ -244,14 +388,14 @@ impl UcapApp {
                 EngineEvent::Transcribed(text) => {
                     if text.is_empty() {
                         println!("[No speech detected]");
-                        self.status_note = Some("No speech".into());
+                        self.status_note = Some(("No speech".into(), Instant::now()));
                     } else {
                         println!("[Transcript] {text}");
                     }
                 }
                 EngineEvent::Error(err) => {
                     eprintln!("{err}");
-                    self.status_note = Some(err);
+                    self.status_note = Some((err, Instant::now()));
                 }
             }
         }
@@ -266,149 +410,473 @@ impl eframe::App for UcapApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.win_focus.ensure_attached(WINDOW_TITLE);
         self.win_focus.track_external_foreground();
+        let (is_dragging, just_finished_drag) = self.win_focus.update_drag();
+        let suppress_clicks = is_dragging || just_finished_drag;
+        if is_dragging {
+            self.pressed = None;
+        }
 
         self.poll_events();
-        let ctx = ui.ctx().clone();
-        ctx.request_repaint_after(Duration::from_millis(40));
+        if let Some((_, since)) = &self.status_note
+            && since.elapsed() >= STATUS_NOTE_TTL
+        {
+            self.status_note = None;
+        }
+
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32();
+        self.last_frame = now;
 
         let state = self.controller.state();
         let can_edit_cfg = state == DictationState::Idle;
-        if !can_edit_cfg {
-            self.lang_menu_open = false;
+        let mode_target = if self.controller.config().inject_mode == InjectMode::SimulatedTyping {
+            1.0
+        } else {
+            0.0
+        };
+        let listen_target = if state == DictationState::Idle {
+            0.0
+        } else {
+            1.0
+        };
+        let busy_target = if state == DictationState::Transcribing {
+            1.0
+        } else {
+            0.0
+        };
+        let mut animating = false;
+        animating |= self.menu_btn_blend.step(
+            if self.menu_open { 1.0 } else { 0.0 },
+            dt,
+            self.reduced_motion,
+        );
+        if self.menu_open {
+            animating |= self.menu_content_spring.step(1.0, dt, self.reduced_motion);
         }
+        animating |= self.mode_thumb.step(mode_target, dt, self.reduced_motion);
+        animating |= self
+            .listening_blend
+            .step(listen_target, dt, self.reduced_motion);
+        animating |= self.busy_blend.step(busy_target, dt, self.reduced_motion);
+        animating |= self.toggle_press.step(
+            if self.pressed == Some(PressedButton::Toggle) {
+                1.0
+            } else {
+                0.0
+            },
+            dt,
+            self.reduced_motion,
+        );
+        animating |= self.menu_press.step(
+            if self.pressed == Some(PressedButton::Menu) {
+                1.0
+            } else {
+                0.0
+            },
+            dt,
+            self.reduced_motion,
+        );
 
-        let target_height = dropdown_window_height(self.lang_menu_open, self.lang_options.len());
-        if (target_height - self.last_height).abs() > 0.5 {
-            self.last_height = target_height;
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
-                PILL_WIDTH,
-                target_height,
-            )));
+        let ctx = ui.ctx().clone();
+        if is_dragging {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
         }
-
-        let dropdown_visible = self.lang_menu_open && can_edit_cfg && self.lang_options.len() > 1;
-        self.win_focus
-            .sync_window_region(dropdown_visible, ctx.pixels_per_point());
+        let was_open = self.menu_open;
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(0.0, DROPDOWN_GAP);
-                    self.draw_pill(ui, state, can_edit_cfg);
-                    if dropdown_visible {
-                        self.draw_language_dropdown(ui, target_height - PILL_HEIGHT - DROPDOWN_GAP);
+                    ui.spacing_mut().item_spacing = Vec2::new(0.0, MENU_GAP);
+                    self.draw_pill(ui, state, suppress_clicks);
+                    if self.menu_open {
+                        self.draw_menu(ui, can_edit_cfg && !suppress_clicks, suppress_clicks);
                     }
                 });
             });
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let target_size = window_size(self.menu_open, self.lang_options.len());
+            if (target_size - self.last_size).length_sq() > 0.25 {
+                self.last_size = target_size;
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(target_size));
+            }
+        }
+        // Clip the HWND region after `draw_pill`/`draw_menu` so clicks that close or open the
+        // menu take effect on the exact same frame before `SwapBuffers` runs.
+        self.win_focus
+            .sync_window_region(self.menu_open, ctx.pixels_per_point());
+
+        if animating || is_dragging || self.menu_open != was_open {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(40));
+        }
     }
 }
 
 impl UcapApp {
-    fn draw_pill(&mut self, ui: &mut egui::Ui, state: DictationState, can_edit_cfg: bool) {
+    fn draw_pill(&mut self, ui: &mut egui::Ui, state: DictationState, suppress_clicks: bool) {
         let ctx = ui.ctx().clone();
-        let action_label = state_label(state);
         let (pill_rect, _) =
             ui.allocate_exact_size(Vec2::new(PILL_WIDTH, PILL_HEIGHT), egui::Sense::hover());
-        ui.painter().rect(
-            pill_rect.shrink(0.5),
-            CornerRadius::same(PILL_RADIUS),
-            COLOR_CANVAS,
-            Stroke::new(1.0, COLOR_HAIRLINE),
-            egui::StrokeKind::Inside,
-        );
-        // Drag anywhere on the pill background to reposition it.
+        paint_surface(ui.painter(), pill_rect, PILL_RADIUS, COLOR_SURFACE_PILL);
+
         let bg = ui.interact(
             pill_rect,
             ui.scope_id().with("ucap_pill_drag"),
-            egui::Sense::drag(),
+            egui::Sense::click_and_drag(),
         );
-        if bg.drag_started() {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-        }
 
-        let inner_rect = pill_rect.shrink(SPACING_XXS);
+        let mut start_drag = bg.drag_started();
+        let inner_rect = pill_rect.shrink(PILL_PAD);
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(SPACING_XXS, 0.0);
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-                let (toggle_fill, toggle_stroke, toggle_fg) = toggle_button_style(state);
-                let toggle_btn = egui::Button::new(
-                    egui::RichText::new(action_label)
-                        .size(LABEL_FONT_SIZE)
-                        .color(toggle_fg)
-                        .strong(),
-                )
-                .fill(toggle_fill)
-                .stroke(toggle_stroke)
-                .min_size(Vec2::new(100.0, CONTROL_HEIGHT))
-                .corner_radius(CornerRadius::same(CONTROL_RADIUS));
+                start_drag |= draw_drag_grip(ui, &ctx, pill_rect.left() + GRIP_CENTER_OFFSET_X);
 
-                let mut toggle_resp =
-                    ui.add_enabled(state != DictationState::Transcribing, toggle_btn);
-                if let Some(note) = &self.status_note {
-                    toggle_resp = toggle_resp.on_hover_text(note);
+                let enabled = state != DictationState::Transcribing;
+                let mut toggle_resp = ui
+                    .allocate_exact_size(
+                        Vec2::new(80.0, CONTROL_HEIGHT),
+                        if enabled {
+                            egui::Sense::click_and_drag()
+                        } else {
+                            egui::Sense::drag()
+                        },
+                    )
+                    .1;
+                let hovered = enabled && toggle_resp.hovered() && !toggle_resp.dragged();
+                if hovered {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                if toggle_resp.clicked() {
+                start_drag |= toggle_resp.drag_started();
+                let toggle_down =
+                    enabled && toggle_resp.is_pointer_button_down_on() && !toggle_resp.dragged();
+
+                let (fill, fg) = toggle_button_colors(
+                    self.listening_blend.value,
+                    self.busy_blend.value,
+                    hovered,
+                );
+                let btn_rect = toggle_resp
+                    .rect
+                    .scale_from_center(1.0 - 0.05 * self.toggle_press.value);
+                ui.painter()
+                    .rect_filled(btn_rect, CornerRadius::same(CONTROL_RADIUS), fill);
+
+                let label = match (&self.status_note, state) {
+                    (Some((note, _)), DictationState::Idle) if note.len() <= 12 => note.as_str(),
+                    _ => state_label(state),
+                };
+                if let Some((note, _)) = &self.status_note {
+                    toggle_resp = toggle_resp.on_hover_text(note.as_str());
+                }
+                ui.painter().text(
+                    btn_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    egui::FontId::proportional(LABEL_FONT_SIZE),
+                    fg,
+                );
+                if !suppress_clicks && enabled && toggle_resp.clicked() {
                     if state == DictationState::Listening {
                         self.win_focus.restore_external_foreground();
+                    } else if state == DictationState::Idle {
+                        self.set_menu_open(false);
                     }
+                    self.status_note = None;
                     self.controller.toggle();
                 }
 
-                let current_lang = self.controller.config().lang.clone();
-                let lang_name = language_display_name(&current_lang);
-                let arrow = if self.lang_menu_open { "▲" } else { "▼" };
-                let lang_label = if self.lang_options.len() > 1 {
-                    format!("{lang_name} {arrow}")
-                } else {
-                    lang_name.into_owned()
-                };
-                let lang_enabled = can_edit_cfg && self.lang_options.len() > 1;
-                let lang_btn = egui::Button::new(
-                    egui::RichText::new(lang_label)
-                        .size(LABEL_FONT_SIZE)
-                        .color(if lang_enabled { COLOR_INK } else { COLOR_ASH }),
-                )
-                .fill(COLOR_SOFT_CLOUD)
-                .stroke(Stroke::NONE)
-                .min_size(Vec2::new(116.0, CONTROL_HEIGHT))
-                .corner_radius(CornerRadius::same(CONTROL_RADIUS));
-                if ui.add_enabled(lang_enabled, lang_btn).clicked() {
-                    self.lang_menu_open = !self.lang_menu_open;
-                }
+                ui.add_space(PILL_GAP);
 
-                let mode = self.controller.config().inject_mode;
-                let mode_label = match mode {
-                    InjectMode::ClipboardPaste => "Paste",
-                    InjectMode::SimulatedTyping => "Type",
-                };
-                let mode_btn = egui::Button::new(
-                    egui::RichText::new(mode_label)
-                        .size(LABEL_FONT_SIZE)
-                        .color(if can_edit_cfg { COLOR_INK } else { COLOR_ASH }),
-                )
-                .fill(COLOR_SOFT_CLOUD)
-                .stroke(Stroke::NONE)
-                .min_size(Vec2::new(72.0, CONTROL_HEIGHT))
-                .corner_radius(CornerRadius::same(CONTROL_RADIUS));
-                if ui.add_enabled(can_edit_cfg, mode_btn).clicked() {
-                    self.controller.set_inject_mode(next_inject_mode(mode));
-                }
-
-                let close_btn =
-                    egui::Button::new(egui::RichText::new("×").size(16.0).color(COLOR_INK))
-                        .fill(COLOR_SOFT_CLOUD)
-                        .stroke(Stroke::NONE)
-                        .min_size(Vec2::splat(CONTROL_HEIGHT))
-                        .corner_radius(CornerRadius::same(CONTROL_RADIUS));
-                if ui.add(close_btn).clicked() {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                let (menu_clicked, menu_down, menu_drag) =
+                    draw_menu_button(ui, &ctx, self.menu_btn_blend.value, self.menu_press.value);
+                start_drag |= menu_drag;
+                self.pressed = (!suppress_clicks)
+                    .then(|| {
+                        toggle_down
+                            .then_some(PressedButton::Toggle)
+                            .or_else(|| menu_down.then_some(PressedButton::Menu))
+                    })
+                    .flatten();
+                if !suppress_clicks && menu_clicked {
+                    self.set_menu_open(!self.menu_open);
                 }
             });
         });
+
+        if start_drag {
+            self.pressed = None;
+            self.win_focus.begin_drag(&ctx);
+        }
     }
+}
+
+fn paint_surface(painter: &egui::Painter, rect: egui::Rect, radius: u8, base_fill: Color32) {
+    painter.rect(
+        rect.shrink(0.5),
+        CornerRadius::same(radius),
+        base_fill,
+        Stroke::new(1.0, COLOR_BORDER),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn draw_drag_grip(ui: &mut egui::Ui, ctx: &egui::Context, center_x: f32) -> bool {
+    let (_, resp) =
+        ui.allocate_exact_size(Vec2::new(GRIP_WIDTH, CONTROL_HEIGHT), egui::Sense::drag());
+    if resp.dragged() {
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    let color = if resp.hovered() || resp.dragged() {
+        COLOR_CHARCOAL
+    } else {
+        COLOR_STEEL
+    };
+    // Symmetric 2x3 grid snapped to whole pixels, optically centered between the curved pill nose
+    // and the primary button.
+    let cx = center_x.round();
+    let cy = resp.rect.center().y.round();
+    for dx in [-2.0_f32, 2.0] {
+        for dy in [-4.0_f32, 0.0, 4.0] {
+            ui.painter()
+                .circle_filled(egui::pos2(cx + dx, cy + dy), 1.2, color);
+        }
+    }
+    resp.drag_started()
+}
+
+fn draw_menu_button(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    open_t: f32,
+    press_t: f32,
+) -> (bool, bool, bool) {
+    let (_, resp) =
+        ui.allocate_exact_size(Vec2::splat(CONTROL_HEIGHT), egui::Sense::click_and_drag());
+    let hovered = resp.hovered() && !resp.dragged();
+    if hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let down = resp.is_pointer_button_down_on() && !resp.dragged();
+    let base_chip = if hovered {
+        COLOR_CHIP_HOVER
+    } else {
+        COLOR_CHIP
+    };
+    let fill = base_chip.lerp_to_gamma(COLOR_WHITE, open_t);
+    let dot_color = COLOR_INK.lerp_to_gamma(COLOR_ON_LIGHT, open_t);
+    let rect = resp.rect.scale_from_center(1.0 - 0.07 * press_t);
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(CONTROL_RADIUS), fill);
+    let center = rect.center();
+    for dx in [-4.5_f32, 0.0, 4.5] {
+        ui.painter()
+            .circle_filled(egui::pos2(center.x + dx, center.y), 1.4, dot_color);
+    }
+    (resp.clicked(), down, resp.drag_started())
+}
+
+fn toggle_button_colors(listen_t: f32, busy_t: f32, hovered: bool) -> (Color32, Color32) {
+    let stop_fill = COLOR_LISTENING.lerp_to_gamma(COLOR_STOP_BUSY, busy_t);
+    let stop_fg = COLOR_WHITE.lerp_to_gamma(COLOR_STOP_BUSY_TEXT, busy_t);
+    let mut fill = COLOR_WHITE.lerp_to_gamma(stop_fill, listen_t);
+    let fg = COLOR_ON_LIGHT.lerp_to_gamma(stop_fg, listen_t);
+    if hovered {
+        fill = fill.lerp_to_gamma(COLOR_WHITE, 0.12);
+    }
+    (fill, fg)
+}
+
+fn draw_language_rows(
+    ui: &mut egui::Ui,
+    inner_w: f32,
+    options: &[LanguageOption],
+    current_lang: &str,
+    can_edit_cfg: bool,
+) -> Option<LanguageOption> {
+    let mut picked = None;
+    let sense = if can_edit_cfg {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    egui::ScrollArea::vertical()
+        .max_height(lang_list_height(options.len()))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, MENU_ROW_GAP);
+            for opt in options {
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(inner_w, MENU_ROW_HEIGHT), sense);
+                let selected = opt.lang.eq_ignore_ascii_case(current_lang);
+                let hovered = can_edit_cfg && resp.hovered();
+                let down = can_edit_cfg && resp.is_pointer_button_down_on();
+                if hovered {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if down {
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(6), COLOR_CHIP_PRESS);
+                } else if selected {
+                    ui.painter().rect(
+                        rect,
+                        CornerRadius::same(6),
+                        COLOR_ACTIVE,
+                        Stroke::new(1.0, COLOR_BORDER),
+                        egui::StrokeKind::Inside,
+                    );
+                } else if hovered {
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(6), COLOR_CHIP_HOVER);
+                }
+                let text_color = if !can_edit_cfg {
+                    COLOR_ASH
+                } else if selected || hovered {
+                    COLOR_INK
+                } else {
+                    COLOR_CHARCOAL
+                };
+                ui.painter().text(
+                    egui::pos2(rect.left() + 8.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    language_display_name(&opt.lang),
+                    egui::FontId::proportional(LABEL_FONT_SIZE),
+                    text_color,
+                );
+                if can_edit_cfg && resp.clicked() {
+                    picked = Some(opt.clone());
+                }
+            }
+        });
+    picked
+}
+
+fn draw_menu_header(ui: &mut egui::Ui, width: f32, title: &str) {
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(width, MENU_HEADER_HEIGHT), egui::Sense::hover());
+    let text = egui::RichText::new(title)
+        .size(10.0)
+        .strong()
+        .color(COLOR_STEEL)
+        .extra_letter_spacing(0.8);
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 6.0, rect.top()),
+            rect.max,
+        )),
+        |ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(text);
+            });
+        },
+    );
+}
+
+fn draw_menu_divider(ui: &mut egui::Ui, width: f32) {
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(width, MENU_DIVIDER_HEIGHT), egui::Sense::hover());
+    ui.painter().hline(
+        (rect.left() + 4.0)..=(rect.right() - 4.0),
+        rect.center().y,
+        Stroke::new(1.0, COLOR_DIVIDER),
+    );
+}
+
+fn draw_mode_segment(
+    ui: &mut egui::Ui,
+    width: f32,
+    current: InjectMode,
+    thumb_t: f32,
+    enabled: bool,
+) -> Option<InjectMode> {
+    let (track_rect, _) =
+        ui.allocate_exact_size(Vec2::new(width, MENU_ROW_HEIGHT), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(track_rect, CornerRadius::same(8), COLOR_CHIP);
+
+    let inner = track_rect.shrink(2.0);
+    let half_w = (inner.width() - 2.0) * 0.5;
+    let thumb_x = egui::lerp(inner.left()..=(inner.left() + half_w + 2.0), thumb_t);
+    let thumb_rect = egui::Rect::from_min_size(
+        egui::pos2(thumb_x, inner.top()),
+        Vec2::new(half_w, inner.height()),
+    );
+
+    let mut picked = None;
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let mut slot_states = [(egui::Rect::NOTHING, false, false, false, ""); 2];
+    for (i, (mode, label)) in [
+        (InjectMode::ClipboardPaste, "Paste"),
+        (InjectMode::SimulatedTyping, "Type"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = if i == 0 {
+            inner.left()
+        } else {
+            inner.left() + half_w + 2.0
+        };
+        let slot = egui::Rect::from_min_size(
+            egui::pos2(x, inner.top()),
+            Vec2::new(half_w, inner.height()),
+        );
+        let resp = ui.interact(slot, ui.scope_id().with(("mode_seg", i)), sense);
+        let selected = current == mode;
+        let hovered = enabled && resp.hovered();
+        let down = enabled && resp.is_pointer_button_down_on();
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if !selected && down {
+            ui.painter()
+                .rect_filled(slot, CornerRadius::same(6), COLOR_CHIP_PRESS);
+        } else if !selected && hovered {
+            ui.painter()
+                .rect_filled(slot, CornerRadius::same(6), COLOR_CHIP_HOVER);
+        }
+        slot_states[i] = (slot, selected, hovered, down, label);
+        if resp.clicked() && !selected {
+            picked = Some(mode);
+        }
+    }
+
+    // Paint the sliding active thumb above hover tracks, below labels.
+    ui.painter().rect(
+        thumb_rect,
+        CornerRadius::same(6),
+        COLOR_ACTIVE,
+        Stroke::new(1.0, COLOR_BORDER),
+        egui::StrokeKind::Inside,
+    );
+    for (slot, selected, hovered, down, label) in slot_states {
+        let color = if !enabled {
+            COLOR_ASH
+        } else if selected || hovered || down {
+            COLOR_INK
+        } else {
+            COLOR_CHARCOAL
+        };
+        ui.painter().text(
+            slot.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(LABEL_FONT_SIZE),
+            color,
+        );
+    }
+
+    picked
 }
 
 fn language_display_name(code: &str) -> Cow<'static, str> {
@@ -453,67 +921,100 @@ fn language_display_name(code: &str) -> Cow<'static, str> {
     Cow::Borrowed(name)
 }
 
-fn toggle_button_style(state: DictationState) -> (Color32, Stroke, Color32) {
-    match state {
-        DictationState::Idle => (COLOR_INK, Stroke::NONE, COLOR_CANVAS),
-        DictationState::Listening => (COLOR_CANVAS, Stroke::new(1.5, COLOR_INK), COLOR_INK),
-        DictationState::Transcribing => (COLOR_ASH, Stroke::NONE, COLOR_CANVAS),
-    }
-}
-
 const fn state_label(state: DictationState) -> &'static str {
     match state {
         DictationState::Idle => "Dictate",
-        DictationState::Listening => "Stop",
-        DictationState::Transcribing => "Working...",
+        DictationState::Listening | DictationState::Transcribing => "Stop",
     }
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn dropdown_window_height(open: bool, option_count: usize) -> f32 {
-    if !open || option_count <= 1 {
-        return PILL_HEIGHT;
+fn lang_list_height(lang_count: usize) -> f32 {
+    if lang_count == 0 {
+        return 0.0;
     }
-    let rows = option_count.min(6) as f32;
-    PILL_HEIGHT
-        + DROPDOWN_GAP
-        + SPACING_XXS * 2.0
-        + rows * DROPDOWN_ROW_HEIGHT
-        + (rows - 1.0) * DROPDOWN_ROW_GAP
+    let rows = lang_count.min(MAX_VISIBLE_LANGS) as f32;
+    rows * MENU_ROW_HEIGHT + (rows - 1.0) * MENU_ROW_GAP
 }
 
-const fn next_inject_mode(mode: InjectMode) -> InjectMode {
-    match mode {
-        InjectMode::ClipboardPaste => InjectMode::SimulatedTyping,
-        InjectMode::SimulatedTyping => InjectMode::ClipboardPaste,
+fn menu_card_height(lang_count: usize) -> f32 {
+    let lang_section = if lang_count > 0 {
+        MENU_HEADER_HEIGHT + 4.0 + lang_list_height(lang_count) + MENU_DIVIDER_HEIGHT
+    } else {
+        0.0
+    };
+    let output_section = MENU_HEADER_HEIGHT + 4.0 + MENU_ROW_HEIGHT;
+    MENU_PAD * 2.0 + lang_section + output_section + MENU_DIVIDER_HEIGHT + MENU_ROW_HEIGHT
+}
+
+fn initial_window_size(lang_count: usize) -> Vec2 {
+    if cfg!(target_os = "windows") {
+        // Keep a fixed HWND size on Windows and clip via `SetWindowRgn` (visual + click-through)
+        // so toggling the menu never triggers eframe's mid-frame GL swapchain resize glitch.
+        window_size(true, lang_count)
+    } else {
+        Vec2::new(PILL_WIDTH, PILL_HEIGHT)
     }
+}
+
+fn window_size(menu_open: bool, lang_count: usize) -> Vec2 {
+    if !menu_open {
+        return Vec2::new(PILL_WIDTH, PILL_HEIGHT);
+    }
+    Vec2::new(
+        MENU_WIDTH,
+        PILL_HEIGHT + MENU_GAP + menu_card_height(lang_count),
+    )
 }
 
 #[cfg(target_os = "windows")]
 mod win_focus {
-    use super::{DROPDOWN_GAP, MENU_RADIUS, PILL_HEIGHT};
+    use super::{MENU_GAP, MENU_RADIUS, PILL_HEIGHT, PILL_WIDTH};
+    use eframe::egui;
     use std::sync::atomic::{AtomicIsize, Ordering};
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         CombineRgn, CreateRoundRectRgn, DeleteObject, RGN_OR, SetWindowRgn,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, EnumWindows, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetClientRect,
-        GetForegroundWindow, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
-        MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPos, WM_MOUSEACTIVATE, WM_NCCALCSIZE, WNDPROC, WS_BORDER,
-        WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_POPUP, WS_SYSMENU,
-        WS_THICKFRAME,
+        GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, MA_NOACTIVATE, SPI_GETCLIENTAREAANIMATION, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, SystemParametersInfoW, WM_MOUSEACTIVATE, WM_NCCALCSIZE,
+        WNDPROC, WS_BORDER, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE,
+        WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
 
     static PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+    fn is_lbutton_down() -> bool {
+        // SAFETY: `GetAsyncKeyState` has no preconditions; sign bit indicates physical press.
+        unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) < 0 }
+    }
+
+    pub fn prefers_reduced_motion() -> bool {
+        let mut animations_enabled: BOOL = 1;
+        // SAFETY: `animations_enabled` is a valid stack `BOOL` out-parameter for `SPI_GETCLIENTAREAANIMATION`.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                (&raw mut animations_enabled).cast(),
+                0,
+            )
+        };
+        ok != 0 && animations_enabled == 0
+    }
 
     #[derive(Default)]
     pub struct FocusGuard {
         own_hwnd: Option<HWND>,
         last_target: Option<HWND>,
         last_region: Option<(i32, i32, bool)>,
+        drag_offset: Option<(i32, i32)>,
     }
 
     impl FocusGuard {
@@ -527,7 +1028,63 @@ mod win_focus {
             }
         }
 
-        pub fn sync_window_region(&mut self, dropdown_open: bool, pixels_per_point: f32) {
+        /// Direct 1:1 Win32 drag (`GetCursorPos` + `SetWindowPos`) bypassing winit's
+        /// `drag_window()` bug where `WindowState::dragging` permanently sticks at `true`
+        /// if the mouse releases before `PostMessageW(WM_NCLBUTTONDOWN)` is processed.
+        pub fn begin_drag(&mut self, _ctx: &egui::Context) {
+            let Some(hwnd) = self.own_hwnd else {
+                return;
+            };
+            if self.drag_offset.is_some() || !is_lbutton_down() {
+                return;
+            }
+            let mut cursor = POINT { x: 0, y: 0 };
+            let mut win = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            // SAFETY: `cursor` and `win` are valid writable structs on the stack.
+            let ok = unsafe {
+                GetCursorPos(&raw mut cursor) != 0 && GetWindowRect(hwnd, &raw mut win) != 0
+            };
+            if ok {
+                self.drag_offset = Some((cursor.x - win.left, cursor.y - win.top));
+            }
+        }
+
+        pub fn update_drag(&mut self) -> (bool, bool) {
+            let Some((dx, dy)) = self.drag_offset else {
+                return (false, false);
+            };
+            if !is_lbutton_down() {
+                self.drag_offset = None;
+                return (false, true);
+            }
+            let Some(hwnd) = self.own_hwnd else {
+                self.drag_offset = None;
+                return (false, true);
+            };
+            let mut cursor = POINT { x: 0, y: 0 };
+            // SAFETY: `cursor` is a valid stack `POINT`; `SetWindowPos` moves `hwnd` without activating it.
+            unsafe {
+                if GetCursorPos(&raw mut cursor) != 0 {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        cursor.x - dx,
+                        cursor.y - dy,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            (true, false)
+        }
+
+        pub fn sync_window_region(&mut self, menu_open: bool, pixels_per_point: f32) {
             let Some(hwnd) = self.own_hwnd else {
                 return;
             };
@@ -546,20 +1103,21 @@ mod win_focus {
             if w <= 0 || h <= 0 {
                 return;
             }
-            let key = (w, h, dropdown_open);
+            let key = (w, h, menu_open);
             if self.last_region == Some(key) {
                 return;
             }
 
+            let pill_w = scale_px(PILL_WIDTH, pixels_per_point).clamp(1, w);
             let pill_h = scale_px(PILL_HEIGHT, pixels_per_point).clamp(1, h);
-            let gap = scale_px(DROPDOWN_GAP, pixels_per_point);
+            let gap = scale_px(MENU_GAP, pixels_per_point);
             // SAFETY: GDI region calls only pass handles created in this scope.
             unsafe {
-                let pill_rgn = CreateRoundRectRgn(0, 0, w + 1, pill_h + 1, pill_h, pill_h);
+                let pill_rgn = CreateRoundRectRgn(0, 0, pill_w + 1, pill_h + 1, pill_h, pill_h);
                 if pill_rgn.is_null() {
                     return;
                 }
-                if dropdown_open && h > pill_h + gap {
+                if menu_open && h > pill_h + gap {
                     let menu_d = scale_px(f32::from(MENU_RADIUS) * 2.0, pixels_per_point).max(1);
                     let menu_rgn =
                         CreateRoundRectRgn(0, pill_h + gap, w + 1, h + 1, menu_d, menu_d);
@@ -708,12 +1266,24 @@ mod win_focus {
 
 #[cfg(not(target_os = "windows"))]
 mod win_focus {
+    use eframe::egui;
+
+    pub fn prefers_reduced_motion() -> bool {
+        false
+    }
+
     #[derive(Default)]
     pub struct FocusGuard;
 
     impl FocusGuard {
         pub fn ensure_attached(&mut self, _title: &str) {}
-        pub fn sync_window_region(&mut self, _dropdown_open: bool, _pixels_per_point: f32) {}
+        pub fn begin_drag(&mut self, ctx: &egui::Context) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        pub fn update_drag(&mut self) -> (bool, bool) {
+            (false, false)
+        }
+        pub fn sync_window_region(&mut self, _menu_open: bool, _pixels_per_point: f32) {}
         pub fn track_external_foreground(&mut self) {}
         pub fn restore_external_foreground(&self) {}
     }
@@ -724,26 +1294,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn computes_dropdown_height_and_inject_modes() {
-        assert!((dropdown_window_height(false, 5) - PILL_HEIGHT).abs() < f32::EPSILON);
-        assert!((dropdown_window_height(true, 1) - PILL_HEIGHT).abs() < f32::EPSILON);
-        assert!(dropdown_window_height(true, 5) > PILL_HEIGHT);
-
-        assert_eq!(
-            next_inject_mode(InjectMode::ClipboardPaste),
-            InjectMode::SimulatedTyping
-        );
-        assert_eq!(
-            next_inject_mode(InjectMode::SimulatedTyping),
-            InjectMode::ClipboardPaste
-        );
+    fn computes_compact_and_menu_window_sizes() {
+        assert_eq!(window_size(false, 5), Vec2::new(PILL_WIDTH, PILL_HEIGHT));
+        assert!((window_size(true, 1).x - MENU_WIDTH).abs() < f32::EPSILON);
+        assert!(window_size(true, 1).y > PILL_HEIGHT);
+        assert!(window_size(true, 5).y > window_size(true, 1).y);
+        assert_eq!(window_size(true, 10), window_size(true, 5));
     }
 
     #[test]
     fn maps_dictation_state_labels() {
         assert_eq!(state_label(DictationState::Idle), "Dictate");
         assert_eq!(state_label(DictationState::Listening), "Stop");
-        assert_eq!(state_label(DictationState::Transcribing), "Working...");
+        assert_eq!(state_label(DictationState::Transcribing), "Stop");
     }
 
     #[test]
@@ -755,5 +1318,41 @@ mod tests {
         assert_eq!(language_display_name("ru"), "Russian");
         assert_eq!(language_display_name("uk"), "Ukrainian");
         assert_eq!(language_display_name("xx"), "XX");
+    }
+
+    #[test]
+    fn spring_converges_and_preserves_interruptibility() {
+        let mut s = Spring1D::new(0.0, 0.24);
+        let mut moving = true;
+        for _ in 0..120 {
+            moving = s.step(1.0, 0.016, false);
+            assert!(s.value <= 1.0001);
+            if !moving {
+                break;
+            }
+        }
+        assert!(!moving);
+        assert!((s.value - 1.0).abs() < f32::EPSILON);
+        assert!(s.velocity.abs() < f32::EPSILON);
+
+        let mut interrupted = Spring1D::new(0.0, 0.24);
+        for _ in 0..4 {
+            interrupted.step(1.0, 0.016, false);
+        }
+        assert!(interrupted.value > 0.1 && interrupted.velocity > 0.0);
+        let before = interrupted.value;
+        // First step after reversing target keeps upward momentum rather than snapping.
+        interrupted.step(0.0, 0.016, false);
+        assert!(interrupted.value > before - 0.1);
+        for _ in 0..120 {
+            if !interrupted.step(0.0, 0.016, false) {
+                break;
+            }
+        }
+        assert!(interrupted.value.abs() < f32::EPSILON);
+
+        assert!(!interrupted.step(1.0, 0.016, true));
+        assert!((interrupted.value - 1.0).abs() < f32::EPSILON);
+        assert!(interrupted.velocity.abs() < f32::EPSILON);
     }
 }
