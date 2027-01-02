@@ -346,11 +346,7 @@ impl UcapApp {
                 ui.painter()
                     .rect_filled(quit_rect, CornerRadius::same(6), COLOR_CHIP_HOVER);
             }
-            let quit_color = if quit_resp.hovered() || quit_down {
-                COLOR_DESTRUCTIVE_HOVER
-            } else {
-                COLOR_LISTENING
-            };
+            let quit_color = quit_text_color(quit_resp.hovered() || quit_down);
             ui.painter().text(
                 egui::pos2(quit_rect.left() + 8.0, quit_rect.center().y),
                 egui::Align2::LEFT_CENTER,
@@ -926,6 +922,14 @@ fn language_display_name(code: &str) -> Cow<'static, str> {
     Cow::Borrowed(name)
 }
 
+const fn quit_text_color(active: bool) -> Color32 {
+    if active {
+        COLOR_DESTRUCTIVE_HOVER
+    } else {
+        COLOR_LISTENING
+    }
+}
+
 const fn state_label(state: DictationState) -> &'static str {
     match state {
         DictationState::Idle => "Dictate",
@@ -1367,5 +1371,131 @@ mod tests {
         assert!(!interrupted.step(1.0, 0.016, true));
         assert!((interrupted.value - 1.0).abs() < f32::EPSILON);
         assert!(interrupted.velocity.abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn visuals_and_surfaces_stay_dark_and_opaque() {
+        let visuals = design_visuals();
+        assert!(visuals.dark_mode);
+        assert_eq!(visuals.panel_fill, Color32::TRANSPARENT);
+        assert_eq!(visuals.window_fill, COLOR_SURFACE_MENU);
+        assert!(COLOR_SURFACE_PILL.is_opaque());
+        assert!(COLOR_SURFACE_MENU.is_opaque());
+        assert_ne!(COLOR_SURFACE_PILL, COLOR_SURFACE_MENU);
+    }
+
+    #[test]
+    fn pill_geometry_and_grip_are_concentric_and_balanced() {
+        assert!((f32::from(PILL_RADIUS - CONTROL_RADIUS) - PILL_PAD).abs() < f32::EPSILON);
+        assert!((PILL_PAD * 2.0 + CONTROL_HEIGHT - PILL_HEIGHT).abs() < f32::EPSILON);
+        let total_w = PILL_PAD + GRIP_WIDTH + 80.0 + PILL_GAP + CONTROL_HEIGHT + PILL_PAD;
+        assert!((total_w - PILL_WIDTH).abs() < f32::EPSILON);
+
+        let left_dot_edge = GRIP_CENTER_OFFSET_X - 2.0;
+        let right_dot_edge = GRIP_CENTER_OFFSET_X + 2.0;
+        let toggle_left = PILL_PAD + GRIP_WIDTH;
+        assert!(left_dot_edge >= 10.0);
+        assert!(toggle_left - right_dot_edge >= 8.0);
+    }
+
+    #[test]
+    fn toggle_button_colors_darken_when_busy_without_turning_gray() {
+        let (idle_fill, idle_fg) = toggle_button_colors(0.0, 0.0, false);
+        let (listen_fill, listen_fg) = toggle_button_colors(1.0, 0.0, false);
+        let (busy_fill, busy_fg) = toggle_button_colors(1.0, 1.0, false);
+
+        assert_eq!(idle_fill, COLOR_WHITE);
+        assert_eq!(idle_fg, COLOR_ON_LIGHT);
+
+        assert!(listen_fill.r() > listen_fill.g() && listen_fill.r() > listen_fill.b());
+        assert!(busy_fill.r() > busy_fill.g() && busy_fill.r() > busy_fill.b());
+        assert!(busy_fill.r() < listen_fill.r());
+        assert!(busy_fg.r() <= listen_fg.r());
+    }
+
+    #[test]
+    fn quit_text_color_is_red_at_rest_and_brightens_on_hover() {
+        let rest = quit_text_color(false);
+        let active = quit_text_color(true);
+        assert_eq!(rest, COLOR_LISTENING);
+        assert_eq!(active, COLOR_DESTRUCTIVE_HOVER);
+        assert!(rest.r() > rest.g() && rest.r() > rest.b());
+        assert!(active.r() > rest.r());
+    }
+
+    #[test]
+    fn initial_window_and_focus_guard_smoke() {
+        let _ = win_focus::prefers_reduced_motion();
+        let mut guard = win_focus::FocusGuard::new();
+        guard.ensure_attached("UcapNonexistentWindowTestTitle");
+        guard.track_external_foreground();
+        guard.restore_external_foreground();
+        guard.sync_window_region(true, 1.0);
+        guard.sync_window_region(false, 1.0);
+        assert_eq!(guard.update_drag(), (false, false));
+
+        let init = initial_window_size(3);
+        if cfg!(target_os = "windows") {
+            assert_eq!(init, window_size(true, 3));
+        } else {
+            assert_eq!(init, Vec2::new(PILL_WIDTH, PILL_HEIGHT));
+        }
+    }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn prop_spring_stays_finite_bounded_and_snaps_on_reduced_motion(
+                start in -10.0_f32..=10.0_f32,
+                target in -10.0_f32..=10.0_f32,
+                dt in 0.001_f32..=0.05_f32,
+                response in 0.05_f32..=1.0_f32,
+            ) {
+                let mut spring = Spring1D::new(start, response);
+                let low = start.min(target) - 0.01;
+                let high = start.max(target) + 0.01;
+                for _ in 0..400 {
+                    let moving = spring.step(target, dt, false);
+                    prop_assert!(spring.value.is_finite());
+                    prop_assert!(spring.velocity.is_finite());
+                    prop_assert!(spring.value >= low && spring.value <= high);
+                    if !moving {
+                        break;
+                    }
+                }
+
+                let mut snapped = Spring1D::new(start, response);
+                prop_assert!(!snapped.step(target, dt, true));
+                prop_assert!((snapped.value - target).abs() <= f32::EPSILON);
+                prop_assert!(snapped.velocity.abs() <= f32::EPSILON);
+            }
+
+            #[test]
+            fn prop_language_display_name_omits_pack_filenames(code in "[a-zA-Z]{1,8}") {
+                let display = language_display_name(&code);
+                prop_assert!(!display.is_empty());
+                prop_assert!(!display.contains(".tzf"));
+                prop_assert!(!display.contains('('));
+                prop_assert!(!display.contains(')'));
+            }
+
+            #[test]
+            fn prop_window_size_monotonic_and_capped(count in 0_usize..=20_usize) {
+                let closed = window_size(false, count);
+                prop_assert_eq!(closed, Vec2::new(PILL_WIDTH, PILL_HEIGHT));
+
+                let open = window_size(true, count);
+                prop_assert!((open.x - MENU_WIDTH).abs() < f32::EPSILON);
+                prop_assert!(open.y > PILL_HEIGHT);
+                if count >= MAX_VISIBLE_LANGS {
+                    prop_assert_eq!(open, window_size(true, MAX_VISIBLE_LANGS));
+                } else {
+                    prop_assert!(window_size(true, count + 1).y > open.y);
+                }
+            }
+        }
     }
 }
