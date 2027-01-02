@@ -1,6 +1,8 @@
 //! Ucap CLI / hotkey runner.
 //! Press `Ctrl+Alt+Space` to start listening, press again to stop, transcribe, and inject text.
 
+mod widget;
+
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use std::env;
@@ -22,6 +24,7 @@ struct CliOptions {
     lang: Option<String>,
     inject_mode: InjectMode,
     restore_clipboard: bool,
+    cli: bool,
 }
 
 fn parse_args<I>(args: I) -> Result<CliOptions, String>
@@ -33,6 +36,7 @@ where
     let mut lang: Option<String> = None;
     let mut inject_mode = InjectMode::ClipboardPaste;
     let mut restore_clipboard = true;
+    let mut cli = false;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -59,6 +63,7 @@ where
                 };
             }
             "--no-restore-clipboard" => restore_clipboard = false,
+            "--cli" => cli = true,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -71,6 +76,7 @@ where
         lang,
         inject_mode,
         restore_clipboard,
+        cli,
     })
 }
 
@@ -145,6 +151,57 @@ fn select_language(requested: Option<&str>, available: &[&str]) -> Result<String
     Ok(chosen.to_string())
 }
 
+fn build_language_options(
+    active_path: &Path,
+    active_langs: &[String],
+) -> Vec<widget::LanguageOption> {
+    let mut options: Vec<widget::LanguageOption> = active_langs
+        .iter()
+        .map(|lang| widget::LanguageOption {
+            lang: lang.clone(),
+            model_path: active_path.to_path_buf(),
+        })
+        .collect();
+
+    if let Some(dir) = active_path.parent()
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        let mut other_packs: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file() && p.extension().is_some_and(|ext| ext == "tzf") && p != active_path
+            })
+            .collect();
+        other_packs.sort();
+
+        for pack in other_packs {
+            if let Some(stem) = pack.file_stem().and_then(|s| s.to_str()) {
+                for tok in stem.split(['-', '_']).filter(|t| !t.is_empty()) {
+                    if !options.iter().any(|o| o.lang.eq_ignore_ascii_case(tok)) {
+                        options.push(widget::LanguageOption {
+                            lang: tok.to_string(),
+                            model_path: pack.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep "en" and "id" first so one click switches between English and Indonesian.
+    options.sort_by_key(|o| {
+        if o.lang.eq_ignore_ascii_case("en") {
+            0
+        } else if o.lang.eq_ignore_ascii_case("id") {
+            1
+        } else {
+            2
+        }
+    });
+    options
+}
+
 fn resolve_default_model(filename: &str) -> PathBuf {
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let exe = env::current_exe().ok();
@@ -199,7 +256,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         Err(msg) => {
             eprintln!("Error: {msg}");
             eprintln!(
-                "Usage: ucap [--asr <path>] [--vad <path>] [--lang <code>] [--inject paste|type] [--no-restore-clipboard]"
+                "Usage: ucap [--asr <path>] [--vad <path>] [--lang <code>] [--inject paste|type] [--no-restore-clipboard] [--cli]"
             );
             std::process::exit(2);
         }
@@ -216,6 +273,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     println!("Loading TinyASR models...");
     let engine = Arc::new(AsrEngine::load(&opts.asr_path, &opts.vad_path)?);
+    let available_langs: Vec<String> = engine
+        .langs()
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+    let lang_options = build_language_options(&opts.asr_path, &available_langs);
     let lang = match select_language(opts.lang.as_deref(), &engine.langs()) {
         Ok(lang) => lang,
         Err(msg) => {
@@ -223,8 +286,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             std::process::exit(2);
         }
     };
-    let mut controller = Controller::new(
-        engine,
+    let controller = Controller::new(
+        Arc::clone(&engine),
         DictationConfig {
             lang: lang.clone(),
             inject_mode: opts.inject_mode,
@@ -246,6 +309,21 @@ fn main() -> Result<(), Box<dyn Error>> {
         opts.inject_mode
     );
 
+    if opts.cli {
+        run_cli_loop(controller, hotkey_id);
+    }
+    widget::run_widget(
+        controller,
+        lang_options,
+        opts.asr_path,
+        engine,
+        opts.vad_path,
+        hotkey_id,
+    )?;
+    Ok(())
+}
+
+fn run_cli_loop(mut controller: Controller, hotkey_id: u32) -> ! {
     let receiver = GlobalHotKeyEvent::receiver();
     let mut stdout = std::io::stdout();
     let mut stderr = std::io::stderr();
@@ -297,6 +375,8 @@ mod tests {
         assert_eq!(defaults.inject_mode, InjectMode::ClipboardPaste);
         assert!(defaults.restore_clipboard);
 
+        assert!(!defaults.cli);
+
         let opts = parse_args([
             "--asr".into(),
             "a.tzf".into(),
@@ -307,6 +387,7 @@ mod tests {
             "--inject".into(),
             "type".into(),
             "--no-restore-clipboard".into(),
+            "--cli".into(),
         ])
         .unwrap();
 
@@ -315,6 +396,7 @@ mod tests {
         assert_eq!(opts.lang, Some("id".into()));
         assert_eq!(opts.inject_mode, InjectMode::SimulatedTyping);
         assert!(!opts.restore_clipboard);
+        assert!(opts.cli);
 
         assert_eq!(
             parse_args(["--inject".into(), "paste".into()])
@@ -424,6 +506,26 @@ mod tests {
         );
         assert!(select_language(Some("en"), &["id", "ms"]).is_err());
         assert!(select_language(None, &[]).is_err());
+    }
+
+    #[test]
+    fn build_language_options_prioritizes_en_and_id_across_packs() {
+        let root = std::env::temp_dir().join(format!("ucap_test_{}_lang_opts", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let en_pack = root.join("en-ru-uk.tzf");
+        let id_pack = root.join("id-ms.tzf");
+        fs::write(&en_pack, b"").unwrap();
+        fs::write(&id_pack, b"").unwrap();
+
+        let opts = build_language_options(&en_pack, &["ru".into(), "en".into(), "uk".into()]);
+        let langs: Vec<&str> = opts.iter().map(|o| o.lang.as_str()).collect();
+        assert_eq!(langs, vec!["en", "id", "ru", "uk", "ms"]);
+        assert_eq!(opts[0].model_path, en_pack);
+        assert_eq!(opts[1].model_path, id_pack);
+
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
