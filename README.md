@@ -32,6 +32,24 @@ cargo build
 cargo run -- --asr models/<model>.tzf --vad models/silero_vad.onnx
 ```
 
+## Verification
+
+Local formatting, linting, unit tests, integration smoke tests, and `proptest` suites:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+Model checking with [Kani](https://model-checking.github.io/kani/) runs on Linux/macOS (and in GitHub Actions via `.github/workflows/ci.yml`). On Windows, run it from WSL2 or a Linux container:
+
+```bash
+cargo install --locked kani-verifier
+cargo kani setup
+cargo kani
+```
+
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
