@@ -19,7 +19,7 @@ use ucap::hotkey::HotkeyHandle;
 struct CliOptions {
     asr_path: PathBuf,
     vad_path: PathBuf,
-    lang: String,
+    lang: Option<String>,
     inject_mode: InjectMode,
     restore_clipboard: bool,
 }
@@ -28,9 +28,9 @@ fn parse_args<I>(args: I) -> Result<CliOptions, String>
 where
     I: IntoIterator<Item = String>,
 {
-    let mut asr_path = resolve_default_model("model.tzf");
+    let mut asr_override: Option<PathBuf> = None;
     let mut vad_path = resolve_default_model("silero_vad.onnx");
-    let mut lang = String::from("en");
+    let mut lang: Option<String> = None;
     let mut inject_mode = InjectMode::ClipboardPaste;
     let mut restore_clipboard = true;
 
@@ -38,13 +38,13 @@ where
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--asr" => {
-                asr_path = PathBuf::from(iter.next().ok_or("missing value for --asr")?);
+                asr_override = Some(PathBuf::from(iter.next().ok_or("missing value for --asr")?));
             }
             "--vad" => {
                 vad_path = PathBuf::from(iter.next().ok_or("missing value for --vad")?);
             }
             "--lang" => {
-                lang = iter.next().ok_or("missing value for --lang")?;
+                lang = Some(iter.next().ok_or("missing value for --lang")?);
             }
             "--inject" => {
                 let mode = iter.next().ok_or("missing value for --inject")?;
@@ -63,6 +63,8 @@ where
         }
     }
 
+    let asr_path = asr_override.unwrap_or_else(|| resolve_default_asr_model(lang.as_deref()));
+
     Ok(CliOptions {
         asr_path,
         vad_path,
@@ -70,6 +72,77 @@ where
         inject_mode,
         restore_clipboard,
     })
+}
+
+fn resolve_default_asr_model(lang: Option<&str>) -> PathBuf {
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let exe = env::current_exe().ok();
+    resolve_asr_model_from(lang, &cwd, exe.as_deref())
+}
+
+fn resolve_asr_model_from(lang: Option<&str>, cwd: &Path, exe_path: Option<&Path>) -> PathBuf {
+    let mut candidate_dirs = vec![cwd.join("models")];
+    if let Some(exe) = exe_path {
+        for ancestor in exe.ancestors().skip(1).take(3) {
+            candidate_dirs.push(ancestor.join("models"));
+        }
+    }
+
+    for dir in candidate_dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut tzf_files: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "tzf"))
+            .collect();
+        if tzf_files.is_empty() {
+            continue;
+        }
+        tzf_files.sort();
+
+        if let Some(target_lang) = lang
+            && let Some(matched) = tzf_files.iter().find(|path| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| {
+                        stem.split(['-', '_'])
+                            .any(|tok| tok.eq_ignore_ascii_case(target_lang))
+                    })
+            })
+        {
+            return matched.clone();
+        }
+
+        let default_model = dir.join("model.tzf");
+        if default_model.exists() {
+            return default_model;
+        }
+        return tzf_files.remove(0);
+    }
+
+    Path::new("models").join("model.tzf")
+}
+
+fn select_language(requested: Option<&str>, available: &[&str]) -> Result<String, String> {
+    if available.is_empty() {
+        return Err("model contains no languages".into());
+    }
+    if let Some(req) = requested {
+        if let Some(&found) = available.iter().find(|code| code.eq_ignore_ascii_case(req)) {
+            return Ok(found.to_string());
+        }
+        return Err(format!(
+            "language '{req}' is not supported by this model (available: {available:?})"
+        ));
+    }
+    let chosen = available
+        .iter()
+        .copied()
+        .find(|code| code.eq_ignore_ascii_case("en"))
+        .unwrap_or(available[0]);
+    Ok(chosen.to_string())
 }
 
 fn resolve_default_model(filename: &str) -> PathBuf {
@@ -143,10 +216,17 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     println!("Loading TinyASR models...");
     let engine = Arc::new(AsrEngine::load(&opts.asr_path, &opts.vad_path)?);
+    let lang = match select_language(opts.lang.as_deref(), &engine.langs()) {
+        Ok(lang) => lang,
+        Err(msg) => {
+            eprintln!("Error: {msg}");
+            std::process::exit(2);
+        }
+    };
     let mut controller = Controller::new(
         engine,
         DictationConfig {
-            lang: opts.lang.clone(),
+            lang: lang.clone(),
             inject_mode: opts.inject_mode,
             restore_clipboard: opts.restore_clipboard,
         },
@@ -156,9 +236,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let _hotkey_handle = HotkeyHandle::register(hotkey)?;
     let hotkey_id = hotkey.id();
 
+    let model_name = opts
+        .asr_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown");
     println!(
-        "Ucap ready! Press Ctrl+Alt+Space to start/stop dictation (lang={}, inject={:?}).",
-        opts.lang, opts.inject_mode
+        "Ucap ready! Press Ctrl+Alt+Space to start/stop dictation (model={model_name}, lang={lang}, inject={:?}).",
+        opts.inject_mode
     );
 
     let receiver = GlobalHotKeyEvent::receiver();
@@ -208,7 +293,7 @@ mod tests {
     #[test]
     fn parses_valid_flags_and_defaults() {
         let defaults = parse_args([]).unwrap();
-        assert_eq!(defaults.lang, "en");
+        assert_eq!(defaults.lang, None);
         assert_eq!(defaults.inject_mode, InjectMode::ClipboardPaste);
         assert!(defaults.restore_clipboard);
 
@@ -227,7 +312,7 @@ mod tests {
 
         assert_eq!(opts.asr_path, PathBuf::from("a.tzf"));
         assert_eq!(opts.vad_path, PathBuf::from("v.onnx"));
-        assert_eq!(opts.lang, "id");
+        assert_eq!(opts.lang, Some("id".into()));
         assert_eq!(opts.inject_mode, InjectMode::SimulatedTyping);
         assert!(!opts.restore_clipboard);
 
@@ -288,6 +373,57 @@ mod tests {
         );
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn resolves_asr_model_by_lang_or_first_tzf() {
+        let root =
+            std::env::temp_dir().join(format!("ucap_test_{}_asr_discovery", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let cwd = root.join("cwd");
+        let empty_cwd = root.join("empty_cwd");
+        let models_dir = cwd.join("models");
+        fs::create_dir_all(&models_dir).unwrap();
+        fs::create_dir_all(&empty_cwd).unwrap();
+
+        let en_pack = models_dir.join("en-ru-uk.tzf");
+        let id_pack = models_dir.join("id-ms.tzf");
+        fs::write(&en_pack, b"").unwrap();
+        fs::write(&id_pack, b"").unwrap();
+
+        // No --lang picks first .tzf sorted alphabetically (en-ru-uk.tzf).
+        assert_eq!(resolve_asr_model_from(None, &cwd, None), en_pack);
+        assert_eq!(resolve_asr_model_from(Some("id"), &cwd, None), id_pack);
+        assert_eq!(resolve_asr_model_from(Some("en"), &cwd, None), en_pack);
+        // Unknown lang token falls back to model.tzf if absent -> first sorted .tzf.
+        assert_eq!(resolve_asr_model_from(Some("ja"), &cwd, None), en_pack);
+        // Token matching avoids substring false positives like "id" matching "rapid.tzf".
+        fs::remove_file(&id_pack).unwrap();
+        fs::write(models_dir.join("rapid.tzf"), b"").unwrap();
+        assert_eq!(resolve_asr_model_from(Some("id"), &cwd, None), en_pack);
+        // No models dir anywhere falls back to models/model.tzf.
+        assert_eq!(
+            resolve_asr_model_from(Some("id"), &empty_cwd, None),
+            PathBuf::from("models").join("model.tzf")
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn selects_and_validates_model_language() {
+        assert_eq!(
+            select_language(None, &["ru", "en", "uk"]),
+            Ok("en".to_string())
+        );
+        assert_eq!(select_language(None, &["id", "ms"]), Ok("id".to_string()));
+        assert_eq!(
+            select_language(Some("ID"), &["id", "ms"]),
+            Ok("id".to_string())
+        );
+        assert!(select_language(Some("en"), &["id", "ms"]).is_err());
+        assert!(select_language(None, &[]).is_err());
     }
 
     #[test]
@@ -363,7 +499,7 @@ mod tests {
                 let opts = parse_args(args).unwrap();
                 prop_assert_eq!(opts.asr_path, PathBuf::from(asr));
                 prop_assert_eq!(opts.vad_path, PathBuf::from(vad));
-                prop_assert_eq!(opts.lang, lang);
+                prop_assert_eq!(opts.lang, Some(lang));
                 prop_assert_eq!(
                     opts.inject_mode,
                     if use_typing {
