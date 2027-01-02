@@ -1,0 +1,16 @@
+# Target build artifacts
+/target/
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Downloaded TinyASR models (keep repo lightweight)
+/models/*.tzf
+/models/*.onnx
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
